@@ -536,13 +536,21 @@ export const DashboardBuilder: React.FC = () => {
   const renderableWidget = (widget: WidgetConfig): WidgetConfig =>
     resolveDashboardWidget(widget, activeDashboard, rowsForWidget, crossFilters);
 
-  /** مسح الشروط التي أفرغت رسمًا: شرط العنصر + الفلاتر العابرة في خطوة واحدة */
+  /** مسح جميع الشروط (شروط العنصر + الفلاتر العابرة + الفلتر العام) */
   const clearFiltersFor = (widget: WidgetConfig) => {
     if (!activeDashboard) return;
     if ((widget.filters || []).length > 0) {
       updateWidgetInDashboard(activeDashboard.id, { ...widget, filters: [] });
     }
     setCrossFilters([]);
+    // أيضاً مسح الفلتر العام so that the chart is not empty after clearing
+    if (activeDashboard.globalFilter) {
+      updateDashboardSettings(activeDashboard.id, {
+        ...activeDashboard,
+        globalFilter: { enabled: false, filters: [], datasetId: activeDashboard.globalFilter?.datasetId },
+        updatedAt: new Date().toISOString(),
+      });
+    }
   };
 
   // Quick mathematical function change directly on dashboard card with animated loading feedback
