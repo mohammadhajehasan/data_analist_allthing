@@ -26,6 +26,7 @@ export const translations = {
       developer: 'تواصل مع المطور',
       suggestions: 'طلبات الاقتراحات',
       intelligence: 'مختبر الذكاء التحليلي',
+      decisions: 'القرارات (بحوث العمليات)',
     },
     header: {
       brandTitle: 'منصة تحليلات المؤسسة',
@@ -316,6 +317,7 @@ nl2sql: {
       developer: 'Contact the Developer',
       suggestions: 'Suggestions Inbox',
       intelligence: 'Analyst Intelligence Lab',
+      decisions: 'Decisions (Operations Research)',
     },
     header: {
       brandTitle: 'Enterprise Analytics Hub',

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { useApp } from '../../context/AppContext';
 import ActiveAiBadge from '../../components/ai/ActiveAiBadge';
 import {
@@ -9,6 +9,7 @@ import {
 import { WidgetConfig } from '../../types';
 import { ChartFactory, getAggregationLabel } from '../../components/charts/ChartFactory';
 import { captureElementToCanvas } from '../../utils/dashboardExport';
+import { resolveDashboardWidget } from '../../utils/dashboardFilters';
 import { aiAuthHeaders } from '../../utils/aiAccessGuard';
 
 interface Slide {
@@ -236,8 +237,27 @@ export function buildAiSlidesFromStory(
 }
 
 export const SlidesExportPanel: React.FC = () => {
-  const { activeDashboard, datasets, activeDataset, language, toast, aiSettings } = useApp();
+  const { activeDashboard: rawDashboard, datasets, activeDataset, language, toast, aiSettings } = useApp();
   const isAr = language === 'ar';
+
+  /**
+   * الشرائح تعرض العناصر محلولة (شروط اللوحة + KPI معاد حسابه) — كان الرقم
+   * المعروض في الشريحة يخالف الرقم المفلتر في البطاقة على نفس الشاشة.
+   */
+  const activeDashboard = useMemo(
+    () =>
+      rawDashboard
+        ? {
+            ...rawDashboard,
+            widgets: rawDashboard.widgets.map((widget) =>
+              resolveDashboardWidget(widget, rawDashboard, (target) =>
+                (datasets.find((d) => d.id === target.datasetId) || activeDataset)?.data as Array<Record<string, unknown>> | undefined
+              )
+            ),
+          }
+        : null,
+    [rawDashboard, datasets, activeDataset]
+  );
 
   const [slides, setSlides] = useState<Slide[]>(() => generateSlidesFromDashboard(
     activeDashboard || { widgets: [] },

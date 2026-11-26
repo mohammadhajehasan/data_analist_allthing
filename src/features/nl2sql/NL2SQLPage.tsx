@@ -51,9 +51,12 @@ import {
   AlignLeft,
   Download,
 } from 'lucide-react';
+import { useActiveDatasetRows } from '../../hooks/useActiveDatasetRows';
 
 export const NL2SQLPage: React.FC = () => {
   const { activeDataset, user, workspace, addAuditLog, toast, language, t, activeAIModelDef, aiSettings, setActiveTab } = useApp();
+  // الاستعلام يحتاج الصفوف: تُجلب عند فتح المختبر
+  useActiveDatasetRows(activeDataset);
   const isAr = language === 'ar';
 
   const [activeSubTab, setActiveSubTab] = useState<'editor' | 'arena' | 'config'>('editor');

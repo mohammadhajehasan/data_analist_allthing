@@ -2,9 +2,12 @@ import React, { useState, useMemo } from 'react';
 import { useApp } from '../../context/AppContext';
 import { DatasetColumn } from '../../types';
 import { Sparkles, CheckCircle, ShieldCheck, Download, Award, ShieldAlert, RefreshCw, Layers, CheckCircle2, ChevronRight, Check, Table2, Trash2 } from 'lucide-react';
+import { useActiveDatasetRows } from '../../hooks/useActiveDatasetRows';
 
 export const DataCleansingPanel: React.FC = () => {
   const { activeDataset, datasets, updateDataset, toast, language } = useApp();
+  // التنظيف يُحسب على الصفوف — تُجلب عند الفتح
+  useActiveDatasetRows(activeDataset);
   const isAr = language === 'ar';
 
   const [cleansingMode, setCleansingMode] = useState<'impute' | 'dedup' | 'outliers' | 'certificate' | 'schema'>('impute');

@@ -51,6 +51,12 @@ interface AppContextType {
   datasets: Dataset[];
   activeDataset: Dataset | null;
   setActiveDatasetId: (id: string) => void;
+  /** يجلب صفوف المجموعة ويعيدها (الإقلاع يجلب الملخصات فقط) */
+  loadDatasetRows: (id: string, force?: boolean) => Promise<Dataset | undefined>;
+  /** معاينة أول N صفوف فقط (صفحة المجموعات) */
+  loadDatasetSample: (id: string, limit?: number) => Promise<void>;
+  /** يجلب صفوف عدة مجموعات — قبل أي عملية تحتاج البيانات كاملة (لقطة/تصدير) */
+  ensureDatasetRows: (ids: string[]) => Promise<void>;
   setActiveDataset: (dataset: Dataset) => void;
   addDataset: (dataset: Omit<Dataset, 'profile'>) => void;
    updateDataset: (dataset: Dataset) => void;
@@ -64,6 +70,10 @@ interface AppContextType {
    deleteDashboard: (id: string) => void;
    addWidgetToDashboard: (dashboardId: string, widget: WidgetConfig) => void;
    updateWidgetInDashboard: (dashboardId: string, widget: WidgetConfig) => void;
+   /** تحديث حقول على مستوى اللوحة (الفلتر العام والاسم…) مع مزامنة خادمية */
+   updateDashboardSettings: (dashboardId: string, patch: Partial<Dashboard>) => void;
+   /** تحديث وظيفي على اللوحة: يمنع فقد تغييرين متتاليين يعتمدان على نفس اللقطة */
+   updateDashboard: (dashboardId: string, updater: (dashboard: Dashboard) => Dashboard) => void;
    deleteWidgetFromDashboard: (dashboardId: string, widgetId: string) => void;
    // الحفظ التلقائي للوحات (شبكة أمان كل 30 ثانية)
    dashboardAutosave: { paused: boolean; lastSavedAt: string | null; lastSavedCount: number };
@@ -131,7 +141,7 @@ interface AppContextType {
     // Authentication
     logout: () => void;
    // Project Snapshot Management
-   exportProjectSnapshot: (customName?: string, customDesc?: string) => ProjectSnapshot;
+   exportProjectSnapshot: (customName?: string, customDesc?: string) => Promise<ProjectSnapshot>;
    restoreProjectSnapshot: (snapshot: ProjectSnapshot) => { success: boolean; message: string };
    isSnapshotModalOpen: boolean;
    setIsSnapshotModalOpen: (open: boolean) => void;
@@ -547,15 +557,20 @@ export const AppProvider: React.FC<{
         const serverRows = Array.isArray(resp?.datasets) ? resp.datasets : [];
         if (serverRows.length === 0) return;
         // تطبيع المجموعات القادمة من الخادم: مخازن قديمة قد تفتقد columnCount/rowCount المحسوبين
-        const normalized = serverRows.map(d => ({
-          ...d,
-          columnCount: d?.columnCount ?? d?.columns?.length ?? 0,
-          rowCount: d?.rowCount ?? d?.data?.length ?? 0,
-          data: Array.isArray(d?.data) ? d.data : [],
-          columns: Array.isArray(d?.columns) ? d.columns : [],
-          sizeBytes: d?.sizeBytes ?? JSON.stringify(d?.data ?? []).length,
-          updatedAt: d?.updatedAt ?? d?.createdAt ?? '',
-        }));
+        const normalized = serverRows.map(d => {
+          const hasRows = Array.isArray(d?.data) && d.data.length > 0;
+          return {
+            ...d,
+            columnCount: d?.columnCount ?? d?.columns?.length ?? 0,
+            rowCount: d?.rowCount ?? d?.data?.length ?? 0,
+            data: hasRows ? d.data : [],
+            columns: Array.isArray(d?.columns) ? d.columns : [],
+            sizeBytes: d?.sizeBytes ?? (hasRows ? JSON.stringify(d.data).length : 0),
+            updatedAt: d?.updatedAt ?? d?.createdAt ?? '',
+            // الخادم يرسل الملخصات فقط: الصفوف تُجلب عند فتح المجموعة
+            dataLoaded: d?.dataLoaded ?? hasRows,
+          };
+        });
         setDatasets(prev => {
           const byId = new Map(prev.map(d => [d.id, d]));
           for (const row of normalized) byId.set(row.id, row);
@@ -1013,8 +1028,11 @@ const refreshOllamaModels = async (): Promise<string[]> => {
   // ----------------------------------------------------
   // Project Snapshot Management Methods
   // ----------------------------------------------------
-  const exportProjectSnapshot = (customName?: string, customDesc?: string): ProjectSnapshot => {
-    const totalRows = datasets.reduce((sum, d) => sum + (d.rowCount || d.data?.length || 0), 0);
+  const exportProjectSnapshot = async (customName?: string, customDesc?: string): Promise<ProjectSnapshot> => {
+    // اللقطة تعِد بكل البيانات — فيُجلب كل ما لم يُحمَّل بعد قبل البناء
+    await Promise.all(datasetsRef.current.map(d => (d.dataLoaded ? Promise.resolve() : loadDatasetRows(d.id))));
+    const snapshotDatasets = datasetsRef.current.map(d => ({ ...d, data: Array.isArray(d.data) ? d.data : [] }));
+    const totalRows = snapshotDatasets.reduce((sum, d) => sum + (d.rowCount || d.data?.length || 0), 0);
     const totalWidgets = dashboards.reduce((sum, d) => sum + (d.widgets?.length || 0), 0);
 
     let savedWorkflows: any[] = [];
@@ -1037,7 +1055,7 @@ const refreshOllamaModels = async (): Promise<string[]> => {
         role: user.role,
       },
       workspace,
-      datasets,
+      datasets: snapshotDatasets,
       dashboards,
       dataStories,
       reports,
@@ -1095,7 +1113,10 @@ const refreshOllamaModels = async (): Promise<string[]> => {
       }
 
       if (Array.isArray(snapshot.datasets) && snapshot.datasets.length > 0) {
-        setDatasets(snapshot.datasets);
+        setDatasets(snapshot.datasets.map(d => ({
+          ...d,
+          dataLoaded: Array.isArray(d.data) && d.data.length > 0,
+        })));
         setActiveDatasetId(snapshot.datasets[0].id);
         // استبدال خادمي كامل: احذف غير الموجود في اللقطة واحفظ محتواها
         if (authUser) {
@@ -1493,10 +1514,80 @@ const refreshOllamaModels = async (): Promise<string[]> => {
      setActiveDatasetId(dataset.id);
    };
 
+  /** مجمّع مرجعي للمجموعات — يحتاجه الجلب الكسول دون إعادة إنشاء الدوال */
+  const datasetsRef = useRef<Dataset[]>([]);
+  useEffect(() => {
+    datasetsRef.current = datasets;
+  }, [datasets]);
+
+  /**
+   * تحميل صفوف مجموعة عند فتحها فقط. الإقلاع يجلب الملخصات (اسم/صفوف/أعمدة)
+   * لأن جلب 71MB مع الإقلاع كان يُجمّد صفحة المجموعات ويبطئ الدخول.
+   */
+  const rowsInFlight = useRef<Set<string>>(new Set());
+  const loadDatasetRows = useCallback(async (id: string, force = false): Promise<Dataset | undefined> => {
+    if (!id) return undefined;
+    const target = datasetsRef.current.find(d => d.id === id);
+    if (!target) return undefined;
+    if (!force && target.dataLoaded) return target;
+    if (rowsInFlight.current.has(id)) return target.data.length > 0 ? target : undefined;
+    rowsInFlight.current.add(id);
+    setDatasets(prev => prev.map(d => d.id === id ? { ...d, dataLoading: true, dataError: undefined } : d));
+    try {
+      const res = await fetch(`/api/datasets/${encodeURIComponent(id)}/rows`, { headers: authHeaders() });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const body = await res.json();
+      const next: Dataset = {
+        ...target,
+        data: Array.isArray(body?.data) ? body.data : [],
+        rowCount: Number(body?.rowCount ?? target.rowCount ?? 0),
+        profile: target.profile ?? body?.profile,
+        dataLoaded: true,
+        dataLoading: false,
+        dataError: undefined,
+      };
+      setDatasets(prev => prev.map(d => d.id === id ? next : d));
+      datasetsRef.current = datasetsRef.current.map(d => d.id === id ? next : d);
+      return next;
+    } catch (err: any) {
+      setDatasets(prev => prev.map(d => d.id === id ? {
+        ...d,
+        dataLoading: false,
+        dataError: String(err?.message || '').includes('404') ? 'المجموعة غير موجودة على الخادم' : 'تعذر تحميل صفوف المجموعة',
+      } : d));
+      return undefined;
+    } finally {
+      rowsInFlight.current.delete(id);
+    }
+  }, [authHeaders]);
+
+  const ensureDatasetRows = useCallback(async (ids: string[]): Promise<void> => {
+    await Promise.all(Array.from(new Set((ids || []).filter(Boolean))).map(id => loadDatasetRows(id)));
+  }, [loadDatasetRows]);
+
+  /**
+   * معاينة أول 50 صفًا فقط —Canvas/free preview: تحميل 73MB لعرض 50 سجلًا هدر
+   * يُشبه ما كنا نفعله في الإقلاع. الصفوف الكاملة تُجلب عند فتح التحليل.
+   */
+  const loadDatasetSample = useCallback(async (id: string, limit = 50): Promise<void> => {
+    if (!id) return;
+    const target = datasetsRef.current.find(d => d.id === id);
+    if (!target || (target.sample && target.sample.length > 0)) return;
+    try {
+      const res = await fetch(`/api/datasets/${encodeURIComponent(id)}/rows?limit=${limit}`, { headers: authHeaders() });
+      if (!res.ok) return;
+      const body = await res.json();
+      const sample = Array.isArray(body?.data) ? body.data : [];
+      setDatasets(prev => prev.map(d => d.id === id ? { ...d, sample } : d));
+      datasetsRef.current = datasetsRef.current.map(d => d.id === id ? { ...d, sample } : d);
+    } catch { /* المعاينة زينة — فشلها لا يُسقط الصفحة */ }
+  }, [authHeaders]);
+
    const addDataset = (newDsData: Omit<Dataset, 'profile'>) => {
      const profiled: Dataset = {
        ...newDsData,
        profile: generateProfile(newDsData),
+       dataLoaded: true,
      };
      setDatasets(prev => [profiled, ...prev]);
      setActiveDatasetId(profiled.id);
@@ -1639,6 +1730,28 @@ const refreshOllamaModels = async (): Promise<string[]> => {
           return next;
         }
         return d;
+      })
+    );
+  };
+
+  const updateDashboardSettings = (dashboardId: string, patch: Partial<Dashboard>) => {
+    setDashboards(prev =>
+      prev.map(d => {
+        if (d.id !== dashboardId) return d;
+        const next = { ...d, ...patch, updatedAt: new Date().toISOString() };
+        syncDashboardToServer(next);
+        return next;
+      })
+    );
+  };
+
+  const updateDashboard = (dashboardId: string, updater: (dashboard: Dashboard) => Dashboard) => {
+    setDashboards(prev =>
+      prev.map(d => {
+        if (d.id !== dashboardId) return d;
+        const next = { ...updater(d), updatedAt: new Date().toISOString() };
+        syncDashboardToServer(next);
+        return next;
       })
     );
   };
@@ -1828,6 +1941,9 @@ const refreshOllamaModels = async (): Promise<string[]> => {
         setWorkspace,
         datasets,
         activeDataset,
+        loadDatasetRows,
+        loadDatasetSample,
+        ensureDatasetRows,
         setActiveDatasetId,
         setActiveDataset,
         addDataset,
@@ -1842,6 +1958,8 @@ const refreshOllamaModels = async (): Promise<string[]> => {
         deleteDashboard,
         addWidgetToDashboard,
         updateWidgetInDashboard,
+        updateDashboardSettings,
+        updateDashboard,
         deleteWidgetFromDashboard,
         dashboardAutosave: dashboardAutosaveState,
         setDashboardAutosavePaused,

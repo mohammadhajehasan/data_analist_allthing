@@ -1,34 +1,67 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import { useApp } from '../../context/AppContext';
+import {
+  applyScenarioControls,
+  buildScenarioProfile,
+  formatControlValue,
+  isNumericColumn,
+  scenarioDefaults,
+  type ScenarioColumn,
+} from '../../utils/scenarioControls';
+import { useActiveDatasetRows } from '../../hooks/useActiveDatasetRows';
 import { ResponsiveContainer, AreaChart, CartesianGrid, XAxis, YAxis, Tooltip, Legend, Line, Area } from 'recharts';
 import { TrendingUp, Sliders, Settings2, RefreshCw, BarChart2, Info } from 'lucide-react';
+import type { WidgetFilter } from '../../types';
+import { applyWidgetFilters } from '../../utils/widgetFilters';
+import { activeGlobalFilters } from '../../utils/dashboardFilters';
 
-export const ForecastingPanel: React.FC = () => {
-  const { activeDataset, language } = useApp();
+export const ForecastingPanel: React.FC<{ extraFilters?: WidgetFilter[] }> = ({ extraFilters = [] }) => {
+  const { activeDataset: sourceDataset, activeDashboard, language } = useApp();
+  // أرقام «الأساس من بياناتك» تحتاج الصفوف فعليًا
+  useActiveDatasetRows(sourceDataset);
   const isAr = language === 'ar';
 
-  const [selectedMetric, setSelectedMetric] = useState('');
-  const [selectedDimension, setSelectedDimension] = useState('');
+  /**
+   * التنبؤ يُبنى على نفس صفوف اللوحة بعد شروطها العامة — وإلا تناقض رقم "الأساس"
+   * مع البطاقات المجاورة له في نفس الشاشة.
+   */
+  const activeDataset = useMemo(() => {
+    if (!sourceDataset) return sourceDataset;
+    const filters = [...activeGlobalFilters(activeDashboard), ...(extraFilters || [])];
+    if (filters.length === 0) return sourceDataset;
+    return { ...sourceDataset, data: applyWidgetFilters(sourceDataset.data, filters).rows };
+  }, [sourceDataset, activeDashboard, extraFilters]);
 
-  // What-If Parameters
-  const [marketingBoost, setMarketingBoost] = useState(0); // in % (-50% to +100%)
-  const [pricingFactor, setPricingFactor] = useState(0); // in % (-30% to +30%)
-  const [seasonalMultiplier, setSeasonalMultiplier] = useState(1.0); // 0.5x to 2.0x
+  // التخزين يحفظ اختيار المستخدم، والعرض يتحقق منه في كل رسم: عمود من مجموعة
+  // سابقة يسقط فورًا إلى أول عمود صالح، فلا يبقى المقياس أو التصنيف على بيانات أخرى.
+  const [metricChoice, setMetricChoice] = useState('');
+  const [dimensionChoice, setDimensionChoice] = useState('');
 
-  // Seed default targets on mount/dataset change
-  useMemo(() => {
-    if (activeDataset?.columns?.length) {
-      const numCols = activeDataset.columns.filter(c => c.type === 'integer' || c.type === 'float');
-      const textCols = activeDataset.columns.filter(c => c.type === 'string' || c.type === 'category' || c.type === 'date');
-      
-      if (numCols.length > 0 && !selectedMetric) {
-        setSelectedMetric(numCols[0].name);
-      }
-      if (textCols.length > 0 && !selectedDimension) {
-        setSelectedDimension(textCols[0].name);
-      }
+  // الأعمدة الرقمية تُكتشف من القيم لا من نوع مُعلَن فقط: ملفات الطاقة تُصدَّر
+  // كثيرًا بنوع `number`/`double` أو بلا نوع، فكانت تُختفي من قائمتي المقياس.
+  const { numericCols, textCols } = useMemo(() => {
+    const rows = activeDataset?.data || [];
+    const numericCols: ScenarioColumn[] = [];
+    const textCols: ScenarioColumn[] = [];
+    for (const column of activeDataset?.columns || []) {
+      (isNumericColumn(column, rows) ? numericCols : textCols).push(column);
     }
+    return { numericCols, textCols };
   }, [activeDataset]);
+  const selectedMetric = numericCols.some((c) => c.name === metricChoice) ? metricChoice : numericCols[0]?.name || '';
+  const selectedDimension = textCols.some((c) => c.name === dimensionChoice) ? dimensionChoice : textCols[0]?.name || '';
+
+  // المتحكمات تُولَّد من نوع بيانات المجموعة النشطة (مبيعات/لوجستيات/طاقة/…)
+  // لا من قائمة ثابتة: سلايدر «السعر» على بيانات شحن يقيس شيئًا آخر غير المقصود.
+  const profile = useMemo(() => buildScenarioProfile(activeDataset), [activeDataset]);
+  const defaults = useMemo(() => scenarioDefaults(profile), [profile]);
+  const [scenarioValues, setScenarioValues] = useState<Record<string, number>>({});
+  // تبديل المجموعة يبدأ من القيم المحايدة: مفاتيح المتحكمات وأوزانها تتبدّل
+  // بتبدّل النوع، وما حُرّك على نوع سابق لا معنى له على النوع الجديد.
+  useEffect(() => {
+    setScenarioValues(defaults);
+  }, [defaults]);
+  const scenario = useMemo(() => applyScenarioControls(profile, scenarioValues), [profile, scenarioValues]);
 
   // Forecast engine processing
   const forecastData = useMemo(() => {
@@ -66,11 +99,11 @@ export const ForecastingPanel: React.FC = () => {
 
     for (let i = 1; i <= forecastSteps; i++) {
       // Calculate what-if scenario impacts
-      const scenarioGrowthFactor = 1 + (marketingBoost / 100) * 0.4 + (pricingFactor / 100) * 0.15;
+      const scenarioGrowthFactor = scenario.factor;
       const baseEstimate = lastHistoryValue + trendGrowth * i;
       
       // Compute forecast with what-if modifiers applied
-      const rawForecast = Math.max(0, baseEstimate * scenarioGrowthFactor * seasonalMultiplier);
+      const rawForecast = Math.max(0, baseEstimate * scenarioGrowthFactor);
       
       // Calculate confidence limits (margins widen as we project further into the future)
       const errorMargin = (historyAvg * 0.12) * Math.sqrt(i);
@@ -91,16 +124,11 @@ export const ForecastingPanel: React.FC = () => {
     }
 
     return forecastedData;
-  }, [activeDataset, selectedMetric, selectedDimension, marketingBoost, pricingFactor, seasonalMultiplier]);
+  }, [activeDataset, selectedMetric, selectedDimension, scenario.factor]);
 
   const resetWhatIf = () => {
-    setMarketingBoost(0);
-    setPricingFactor(0);
-    setSeasonalMultiplier(1.0);
+    setScenarioValues(defaults);
   };
-
-  const numericCols = activeDataset?.columns.filter(c => c.type === 'integer' || c.type === 'float') || [];
-  const textCols = activeDataset?.columns.filter(c => c.type === 'string' || c.type === 'category' || c.type === 'date') || [];
 
   return (
     <div className="bg-[var(--cds-layer-02)] border border-[var(--cds-border-subtle)] p-5 space-y-5">
@@ -114,8 +142,8 @@ export const ForecastingPanel: React.FC = () => {
             </h3>
             <p className="text-[11px] text-[var(--cds-text-02)] mt-0.5">
               {isAr
-                ? 'توقع مسار الأرقام والمبيعات لـ 12 شهراً القادمة بناءً على تعديلات تسويقية وتسعيرية افتراضية'
-                : 'Project metrics 12 months ahead using Holt-Winters math modified by real-time What-If inputs'}
+                ? `توقع 12 شهرًا من الأرقام، مع محرّكات سيناريو تُولَّد من نوع بياناتك${profile ? ` — ${profile.labelAr}` : ''}`
+                : `Project metrics 12 months ahead, with scenario drivers generated from your dataset type${profile ? ` — ${profile.labelEn}` : ''}`}
             </p>
           </div>
         </div>
@@ -126,7 +154,7 @@ export const ForecastingPanel: React.FC = () => {
             <span className="text-[var(--cds-text-03)]">{isAr ? 'المقياس:' : 'Metric:'}</span>
             <select
               value={selectedMetric}
-              onChange={e => setSelectedMetric(e.target.value)}
+              onChange={e => setMetricChoice(e.target.value)}
               className="bg-[var(--cds-layer-01)] border border-[var(--cds-border-subtle)] text-[#24a148] px-2 py-1 outline-none font-bold"
             >
               {numericCols.map(col => (
@@ -141,7 +169,7 @@ export const ForecastingPanel: React.FC = () => {
             <span className="text-[var(--cds-text-03)]">{isAr ? 'التصنيف:' : 'Group By:'}</span>
             <select
               value={selectedDimension}
-              onChange={e => setSelectedDimension(e.target.value)}
+              onChange={e => setDimensionChoice(e.target.value)}
               className="bg-[var(--cds-layer-01)] border border-[var(--cds-border-subtle)] text-[#33b1ff] px-2 py-1 outline-none font-bold"
             >
               {textCols.map(col => (
@@ -251,74 +279,89 @@ export const ForecastingPanel: React.FC = () => {
               </button>
             </div>
 
-            {/* Slider 1: Marketing Spend Boost */}
-            <div className="space-y-1">
-              <div className="flex justify-between items-center text-[11px] font-mono">
-                <span className="text-[var(--cds-text-02)]">{isAr ? '📣 تكثيف الإنفاق التسويقي:' : '📣 Marketing Boost:'}</span>
-                <span className={`font-bold ${marketingBoost >= 0 ? 'text-[#24a148]' : 'text-[#da1e28]'}`}>
-                  {marketingBoost > 0 ? `+${marketingBoost}%` : `${marketingBoost}%`}
-                </span>
-              </div>
-              <input
-                type="range"
-                min="-50"
-                max="100"
-                step="5"
-                value={marketingBoost}
-                onChange={e => setMarketingBoost(Number(e.target.value))}
-                className="w-full accent-[#ff832b] h-1.5 bg-[var(--cds-layer-01)] rounded-none appearance-none cursor-pointer"
-              />
-              <div className="flex justify-between text-[9px] font-mono text-[var(--cds-text-03)]">
-                <span>-50% (Budget Cut)</span>
-                <span>+100% (Double Budget)</span>
-              </div>
-            </div>
+            {/* متحكمات مولّدة من نوع البيانات — لا سلايدرات مثبّتة */}
+            {profile ? (
+              <>
+                <div className="flex flex-wrap items-center gap-2 text-[10px] font-mono">
+                  <span className="px-2 py-0.5 bg-[#ff832b]/10 border border-[#ff832b]/40 text-[#ff832b] font-bold">
+                    {isAr ? `نوع البيانات: ${profile.labelAr}` : `Data type: ${profile.labelEn}`}
+                  </span>
+                  <span className="text-[var(--cds-text-03)]">
+                    {isAr ? `ثقة ${profile.confidence === 'high' ? 'عالية' : profile.confidence === 'medium' ? 'متوسطة' : 'منخفضة'}` : `confidence ${profile.confidence}`}
+                  </span>
+                  {profile.signals.length > 0 && (
+                    <span className="text-[var(--cds-text-03)] truncate max-w-full" title={profile.signals.join(', ')}>
+                      {isAr ? 'أعمدة رجّحت النوع: ' : 'signals: '}{profile.signals.join(' · ')}
+                    </span>
+                  )}
+                </div>
 
-            {/* Slider 2: Pricing Factor Adjustments */}
-            <div className="space-y-1">
-              <div className="flex justify-between items-center text-[11px] font-mono">
-                <span className="text-[var(--cds-text-02)]">{isAr ? '🏷️ تخفيض / زيادة الأسعار:' : '🏷️ Price Adjustment:'}</span>
-                <span className={`font-bold ${pricingFactor >= 0 ? 'text-[#33b1ff]' : 'text-[#ff832b]'}`}>
-                  {pricingFactor > 0 ? `+${pricingFactor}%` : `${pricingFactor}%`}
-                </span>
-              </div>
-              <input
-                type="range"
-                min="-30"
-                max="30"
-                step="2"
-                value={pricingFactor}
-                onChange={e => setPricingFactor(Number(e.target.value))}
-                className="w-full accent-[#ff832b] h-1.5 bg-[var(--cds-layer-01)] rounded-none appearance-none cursor-pointer"
-              />
-              <div className="flex justify-between text-[9px] font-mono text-[var(--cds-text-03)]">
-                <span>-30% (Discounts)</span>
-                <span>+30% (Premium Markup)</span>
-              </div>
-            </div>
+                {profile.controls.map((control) => {
+                  const value = scenarioValues[control.key] ?? control.default;
+                  const moved = value !== control.default;
+                  return (
+                    <div key={control.key} className="space-y-1">
+                      <div className="flex justify-between items-center gap-2 text-[11px] font-mono">
+                        <span className="text-[var(--cds-text-02)]">{control.icon} {isAr ? control.labelAr : control.labelEn}</span>
+                        <span className={`font-bold ${!moved ? 'text-[var(--cds-text-03)]' : control.weight >= 0 ? 'text-[#24a148]' : 'text-[#33b1ff]'}`}>
+                          {formatControlValue(control, value)}
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={control.min}
+                        max={control.max}
+                        step={control.step}
+                        value={value}
+                        onChange={e => setScenarioValues(prev => ({ ...prev, [control.key]: Number(e.target.value) }))}
+                        className="w-full accent-[#ff832b] h-1.5 bg-[var(--cds-layer-01)] rounded-none appearance-none cursor-pointer"
+                      />
+                      <div className="flex justify-between text-[9px] font-mono text-[var(--cds-text-03)]">
+                        <span>{formatControlValue(control, control.min)}</span>
+                        <span>{isAr ? `وزن ${control.weight}` : `weight ${control.weight}`}</span>
+                        <span>{formatControlValue(control, control.max)}</span>
+                      </div>
+                      <p className="text-[9px] font-mono text-[var(--cds-text-03)] leading-relaxed">
+                        {isAr ? control.hintAr : control.hintEn}
+                      </p>
+                    </div>
+                  );
+                })}
 
-            {/* Slider 3: Seasonal multiplier */}
-            <div className="space-y-1">
-              <div className="flex justify-between items-center text-[11px] font-mono">
-                <span className="text-[var(--cds-text-02)]">{isAr ? '❄️ العامل الموسمي والظروف:' : '❄️ Seasonal Coefficient:'}</span>
-                <span className="font-bold text-white">
-                  {seasonalMultiplier}x
-                </span>
-              </div>
-              <input
-                type="range"
-                min="0.5"
-                max="2.0"
-                step="0.1"
-                value={seasonalMultiplier}
-                onChange={e => setSeasonalMultiplier(Number(e.target.value))}
-                className="w-full accent-[#ff832b] h-1.5 bg-[var(--cds-layer-01)] rounded-none appearance-none cursor-pointer"
-              />
-              <div className="flex justify-between text-[9px] font-mono text-[var(--cds-text-03)]">
-                <span>0.5x (Recession/Low Season)</span>
-                <span>2.0x (Peak Season/Holiday)</span>
-              </div>
-            </div>
+                {profile.baseline.length > 0 && (
+                  <div className="p-2 bg-[var(--cds-layer-02)] border border-[var(--cds-border-subtle)] text-[10px] font-mono space-y-0.5">
+                    <p className="text-[var(--cds-text-03)] uppercase">{isAr ? 'الأساس من بياناتك' : 'Baseline from your data'}</p>
+                    {profile.baseline.map(fact => (
+                      <div key={fact.labelEn} className="flex justify-between gap-2">
+                        <span className="text-[var(--cds-text-02)]">{isAr ? fact.labelAr : fact.labelEn}</span>
+                        <span className="text-white font-bold">
+                          {fact.value.toLocaleString(isAr ? 'ar' : 'en-US')}{fact.unit || ''}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                <div className="p-2 bg-[var(--cds-layer-02)] border border-[var(--cds-border-subtle)] text-[10px] font-mono space-y-0.5">
+                  <p className="text-[var(--cds-text-03)] uppercase">{isAr ? 'أثر السيناريو الحالي' : 'Current scenario effect'}</p>
+                  <p className="text-[#ff832b] font-bold">
+                    {isAr ? 'العامل على التوقعات' : 'Forecast factor'}: ×{scenario.factor}
+                  </p>
+                  {scenario.lines.map((line, i) => <p key={i} className="text-[var(--cds-text-02)]">• {line}</p>)}
+                </div>
+
+                {profile.warnings.map((warning, i) => (
+                  <p key={i} className="text-[10px] font-mono text-[#f1c21b] leading-relaxed">⚠ {warning}</p>
+                ))}
+              </>
+            ) : (
+              <p className="text-[11px] font-mono text-[var(--cds-text-03)] leading-relaxed">
+                {isAr
+                  ? 'اختر مجموعة بيانات نشطة لتُولَّد متحكمات السيناريو المناسبة لنوعها.'
+                  : 'Select an active dataset to generate scenario controls for its type.'}
+              </p>
+            )}
+
           </div>
 
           {/* Quick Informational Notice */}
@@ -329,8 +372,8 @@ export const ForecastingPanel: React.FC = () => {
             </div>
             <p>
               {isAr
-                ? 'تعتمد النمذجة على خوارزمية Holt-Winters التي تكتشف الأنماط الموسمية وتدمج المتغيرات لإنشاء تمثيل تخيلي مرن.'
-                : 'Employs Holt-Winters logic to synthesize baseline seasonality modified by real-time marketing & price elasticity formulas.'}
+                ? 'الخط الأساسي خطي مع قناة ثقة تتسع مع الأفق، ويُضرب بعامل مركّب من محرّكات نوع بياناتك. أوزان المحرّكات افتراضات معلنة لا معاملات مقدّرة — تُقرأ للمقارنة والاتجاه، ولا تُقدَّم كتنبؤ مُثبت.'
+                : 'Linear baseline with a widening confidence band, multiplied by a composite factor from your dataset-type drivers. Driver weights are declared assumptions, not estimated coefficients — directional use only.'}
             </p>
           </div>
         </div>

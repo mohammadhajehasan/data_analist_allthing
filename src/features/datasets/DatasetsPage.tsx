@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import { useApp } from '../../context/AppContext';
 import { Dataset, DatasetColumn, DatasetFormat } from '../../types';
 import { parseUploadedFile, parseAllTablesFromFile, ParsedTableResult } from '../../utils/fileDataParser';
@@ -52,6 +52,8 @@ export const DatasetsPage: React.FC = () => {
     datasets,
     activeDataset,
     setActiveDatasetId,
+    loadDatasetRows,
+    loadDatasetSample,
     addDataset,
     deleteDataset,
     deleteDatasets,
@@ -78,6 +80,11 @@ export const DatasetsPage: React.FC = () => {
 
   // Data Preview & Processing Loading State
   const [previewDatasetId, setPreviewDatasetId] = useState<string | null>(activeDataset?.id || (datasets[0]?.id ?? null));
+
+  // المعاينة تحتاج 50 صفًا فقط — لا تُحمَّل 73MB لعرض جدول معاينة
+  useEffect(() => {
+    if (previewDatasetId) void loadDatasetSample(previewDatasetId, 50);
+  }, [previewDatasetId, loadDatasetSample]);
   const [isProcessingDataset, setIsProcessingDataset] = useState<boolean>(false);
 
   const handleSelectDatasetForPreview = (id: string) => {
@@ -89,8 +96,10 @@ export const DatasetsPage: React.FC = () => {
     }, 450);
   };
 
-  const handleExportFullDataset = (ds: Dataset, format: 'csv' | 'xlsx') => {
-    const rawData = ds.data && ds.data.length > 0 ? ds.data : [];
+  const handleExportFullDataset = async (ds: Dataset, format: 'csv' | 'xlsx') => {
+    // التصدير يحتاج الصفوف كاملة: تُجلب المجموعة الآن إن لم تكن محمّلة
+    const loaded = ds.dataLoaded && ds.data.length > 0 ? ds : await loadDatasetRows(ds.id);
+    const rawData = loaded?.data && loaded.data.length > 0 ? loaded.data : [];
     if (rawData.length === 0) {
       toast.warning(
         isAr ? 'مجموعة البيانات فارغة' : 'Empty Dataset',
@@ -158,6 +167,15 @@ export const DatasetsPage: React.FC = () => {
     if (!previewDatasetId) return datasets[0] || null;
     return datasets.find(d => d.id === previewDatasetId) || datasets[0] || null;
   }, [datasets, previewDatasetId]);
+
+  /** المعاينة تقرأ العيّنة (50 صفًا) أو الصفوف إن كانت محمّلة — لا تحمّل 73MB */
+  const previewForTable = useMemo(() => {
+    if (!currentPreviewDataset) return null;
+    const rows = currentPreviewDataset.data.length > 0
+      ? currentPreviewDataset.data
+      : (currentPreviewDataset.sample || []);
+    return { ...currentPreviewDataset, data: rows };
+  }, [currentPreviewDataset]);
 
   // Selected datasets objects for comparison
   const selectedDatasetsForComparison = useMemo(() => {
@@ -639,6 +657,32 @@ export const DatasetsPage: React.FC = () => {
             </div>
           )}
 
+          {/* إعلان سياسة التحميل: الإقلاع ملخصات، والصفوف عند الفتح */}
+          <div
+            data-testid="lazy-load-notice"
+            className="border border-[#33b1ff]/40 bg-[#33b1ff]/8 px-3 py-2 text-[11px] font-mono text-[var(--cds-text-02)] flex flex-wrap items-center gap-2"
+          >
+            <Database className="w-3.5 h-3.5 text-[#33b1ff] shrink-0" />
+            <span>
+              {isAr
+                ? 'الإقلاع يجلب ملخصات المجموعات فقط (الصفوف والأعمدة والحجم)، وصفوف كل مجموعة تُحمَّل عند فتحها — فلا ينتظر الدخول تحميل بيانات بالعشرات من الميغابايت.'
+                : 'Startup loads dataset summaries only (rows, columns, size). A dataset’s rows load when you open it, so sign-in never waits on tens of MB.'}
+            </span>
+            {datasets.some(d => d.dataLoading) ? (
+              <span className="text-[#f1c21b] inline-flex items-center gap-1.5">
+                <Loader2 className="w-3 h-3 animate-spin" />
+                {isAr ? 'جارٍ تحميل صفوف المجموعة المفتوحة…' : 'Loading the opened dataset’s rows…'}
+              </span>
+            ) : null}
+            {datasets.filter(d => d.dataError).length > 0 ? (
+              <span className="text-[#da1e28]">
+                {isAr
+                  ? `تعذر تحميل صفوف ${datasets.filter(d => d.dataError).length} مجموعة — أعد المحاولة بفتحها.`
+                  : `${datasets.filter(d => d.dataError).length} dataset(s) failed to load — open again to retry.`}
+              </span>
+            ) : null}
+          </div>
+
           {/* Datasets Table - IBM Carbon Data Table Style */}
           <div className="carbon-tile overflow-hidden shadow-none">
             <div className="bg-[var(--cds-layer-02)] px-5 py-3.5 border-b border-[var(--cds-border-subtle)] flex flex-wrap items-center justify-between gap-3">
@@ -978,7 +1022,7 @@ export const DatasetsPage: React.FC = () => {
                   </div>
                 </div>
               ) : (
-                <DataPreview dataset={currentPreviewDataset} />
+                <DataPreview dataset={previewForTable || currentPreviewDataset} />
               )}
             </div>
           )}

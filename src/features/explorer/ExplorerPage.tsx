@@ -1,6 +1,8 @@
 import React, { useState, useMemo, useEffect, useCallback } from 'react';
 import { useApp } from '../../context/AppContext';
-import { AggregationFunction, FilterCondition, QueryRequest, QueryResult, WidgetType } from '../../types';
+import { AggregationFunction, FilterCondition, QueryRequest, QueryResult, WidgetFilter, WidgetType } from '../../types';
+import { WidgetFilterEditor } from '../../components/dashboards/WidgetFilterEditor';
+import { applyWidgetFilters, describeFilters, isFilterComplete } from '../../utils/widgetFilters';
 import { executeAnalyticalQuery, executeSqlOnDataset } from '../../utils/analyticsEngine';
 import { ChartFactory, AGGREGATION_OPTIONS } from '../../components/charts/ChartFactory';
 import { EmptyState } from '../../components/common/EmptyState';
@@ -29,9 +31,12 @@ import {
   PieChart as PieIcon,
   LineChart as LineIcon,
 } from 'lucide-react';
+import { useActiveDatasetRows } from '../../hooks/useActiveDatasetRows';
 
 export const ExplorerPage: React.FC = () => {
   const { activeDataset, datasets, setActiveDatasetId, language, t, setActiveTab } = useApp();
+  // الصفوف تُجلب عند فتح المستكشف (الإقلاع ملخصات فقط)
+  useActiveDatasetRows(activeDataset);
 
   // Primary interactive views: Table | Chart Analytics | Interactive SQL
   const [activeView, setActiveView] = useState<'table' | 'chart' | 'sql'>('table');
@@ -39,6 +44,8 @@ export const ExplorerPage: React.FC = () => {
   const [selectedAggregation, setSelectedAggregation] = useState<AggregationFunction>('sum');
   const [searchKeyword, setSearchKeyword] = useState('');
   const [filters, setFilters] = useState<FilterCondition[]>([]);
+  /** فلتر الرسوم وحده — بقيم من قائمة الأعمدة، لا يمسّ جدول الصفحة ولا استعلام SQL */
+  const [chartFilters, setChartFilters] = useState<WidgetFilter[]>([]);
   const [rawSqlQuery, setRawSqlQuery] = useState('');
   const [executedSql, setExecutedSql] = useState('');
   const [selectedXAxis, setSelectedXAxis] = useState<string>('');
@@ -66,6 +73,7 @@ export const ExplorerPage: React.FC = () => {
       setRawSqlQuery(defaultSql);
       setExecutedSql('');
       setFilters([]);
+      setChartFilters([]);
       setSearchKeyword('');
       setSortColumn(null);
     }
@@ -219,6 +227,20 @@ export const ExplorerPage: React.FC = () => {
     selectedYAxis,
   ]);
 
+  /**
+   * فلتر الرسوم: شروط على عمود بقيمة تُختار من البيانات نفسها، تُطبَّق قبل التجميع
+   * (نفس منطق عناصر اللوحات) — لا يمسّ جدول الصفحة ولا نتائج SQL.
+   */
+  const chartFiltersApplied = useMemo(
+    () => chartFilters.filter(f => isFilterComplete(f) && (activeDataset?.columns || []).some(c => c.name === f.column)),
+    [chartFilters, activeDataset]
+  );
+  const chartRows = useMemo(
+    () => applyWidgetFilters(queryResult.rows, chartFiltersApplied).rows,
+    [queryResult.rows, chartFiltersApplied]
+  );
+  const chartFilterLabel = describeFilters(chartFiltersApplied, language === 'ar' ? 'ar' : 'en');
+
   // Data Profiling metrics calculation
   const profilingMetrics = useMemo(() => {
     if (!activeDataset || !activeDataset.columns || !activeDataset.data) return [];
@@ -362,12 +384,29 @@ export const ExplorerPage: React.FC = () => {
             >
               {datasets.map(ds => (
                 <option key={ds.id} value={ds.id}>
-                  {ds.name} ({ds.format.toUpperCase()} • {ds.rowCount.toLocaleString()} rows)
+                  {/* بعض المجموعات تصل بلا حقل الصيغة — يُعرض «CSV» بدل إسقاط الصفحة */}
+                  {ds.name} ({(ds.format || 'csv').toUpperCase()} • {(ds.rowCount || 0).toLocaleString()} rows)
                 </option>
               ))}
             </select>
           </div>
         </div>
+
+        {/* صفوف المجموعة تُجلب عند فتحها — نُعلن حالة التحميل بدل جدول فارغ */}
+        {activeDataset?.dataLoading ? (
+          <div data-testid="explorer-rows-loading" className="flex items-center gap-2 text-[11px] font-mono text-[#f1c21b] border border-[#f1c21b]/40 bg-[#f1c21b]/10 px-3 py-1.5">
+            <Clock className="w-3.5 h-3.5 animate-pulse" />
+            {language === 'ar'
+              ? `جارٍ تحميل ${activeDataset.rowCount.toLocaleString()} صفًا من «${activeDataset.name}»…`
+              : `Loading ${activeDataset.rowCount.toLocaleString()} rows of “${activeDataset.name}”…`}
+          </div>
+        ) : null}
+        {activeDataset?.dataError ? (
+          <div data-testid="explorer-rows-error" className="text-[11px] font-mono text-[#da1e28] border border-[#da1e28]/40 bg-[#da1e28]/10 px-3 py-1.5">
+            {activeDataset.dataError}
+            {language === 'ar' ? ' — أعد فتح المجموعة من صفحة المجموعات.' : ' — reopen it from the Datasets page.'}
+          </div>
+        ) : null}
 
         {/* View Mode Switcher */}
         <div className="flex flex-wrap items-center gap-2">
@@ -802,11 +841,40 @@ export const ExplorerPage: React.FC = () => {
             </div>
           </div>
 
+          {/* فلتر أعمدة الرسوم — قيم من قائمة الأعمدة الفعلية، لا كتابة حرة */}
+          <div className="bg-[var(--cds-layer-01)] border border-[var(--cds-border-subtle)] rounded-lg p-4 shadow-sm">
+            <WidgetFilterEditor
+              filters={chartFilters}
+              onChange={setChartFilters}
+              columns={activeDataset.columns}
+              rows={queryResult.rows}
+              isAr={language === 'ar'}
+              defaultColumn={selectedXAxis}
+            />
+            {chartFilterLabel && (
+              <div className="flex flex-wrap items-center gap-2 pt-3 mt-3 border-t border-[var(--cds-border-subtle)]">
+                <span
+                  data-testid="explorer-chart-filter-badge"
+                  className="text-[11px] font-mono text-[#f1c21b] border border-[#f1c21b]/40 bg-[#f1c21b]/10 px-2 py-0.5 inline-flex items-center gap-1.5"
+                  title={chartFilterLabel}
+                >
+                  <Filter className="w-3 h-3 shrink-0" />
+                  <span>{chartFilterLabel}</span>
+                </span>
+                <span className="text-[11px] font-mono text-[var(--cds-text-03)]">
+                  {language === 'ar'
+                    ? `${chartRows.length.toLocaleString()} صفًا مطابقًا تُجمَّع في الرسم`
+                    : `${chartRows.length.toLocaleString()} matching rows aggregated in the chart`}
+                </span>
+              </div>
+            )}
+          </div>
+
           {/* Interactive Recharts Canvas */}
           <div className="h-[500px] bg-[var(--cds-layer-01)] border border-[var(--cds-border-subtle)] rounded-lg p-4 shadow-sm">
             <ChartFactory
               dataset={activeDataset}
-              customData={queryResult.rows}
+              customData={chartRows}
               widget={{
                 id: 'exp-chart',
                 title: `${selectedAggregation.toUpperCase()}(${selectedYAxis}) by ${selectedXAxis}`,

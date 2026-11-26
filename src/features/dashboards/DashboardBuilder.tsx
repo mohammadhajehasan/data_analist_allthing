@@ -1,7 +1,19 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { AnimatePresence } from 'motion/react';
 import { useApp } from '../../context/AppContext';
-import { WidgetConfig, WidgetType, AggregationFunction, Dataset } from '../../types';
+import { WidgetConfig, WidgetType, AggregationFunction, Dataset, WidgetFilter, WidgetFilterOperator } from '../../types';
+import { isFilterComplete, describeFilters, applyWidgetFilters } from '../../utils/widgetFilters';
+import {
+  activeGlobalFilters,
+  widgetUsesGlobalFilter,
+  countWidgetsUsingGlobalFilter,
+  describeConditionImpact,
+  resolveDashboardWidget,
+  captureSavedView,
+  applySavedView,
+} from '../../utils/dashboardFilters';
+import { computeFilteredKpi } from '../../utils/kpiMetric';
+import { WidgetFilterEditor } from '../../components/dashboards/WidgetFilterEditor';
 import {
   ChartFactory,
   KpiCard,
@@ -94,6 +106,9 @@ export const DashboardBuilder: React.FC = () => {
     deleteDashboard,
     addWidgetToDashboard,
     updateWidgetInDashboard,
+    updateDashboardSettings,
+    updateDashboard,
+    ensureDatasetRows,
     deleteWidgetFromDashboard,
     dashboardAutosave,
     setDashboardAutosavePaused,
@@ -134,7 +149,9 @@ export const DashboardBuilder: React.FC = () => {
   const [selectedTheme, setSelectedTheme] = useState<string>('professional');
 
   // Advanced Tools Sub-Tabs State
-  const [advancedToolTab, setAdvancedToolTab] = useState<'agent' | 'forecast' | 'audio' | 'slides'>('forecast');
+  // افتراضيًا لوحة الوكيل: لوحة التنبؤ تحسب على صفوف المجموعة النشطة، وفتحها تلقائيًا
+  // كان يجلب 72MB لمجموعة لا تخص اللوحة المعروضة
+  const [advancedToolTab, setAdvancedToolTab] = useState<'agent' | 'forecast' | 'audio' | 'slides'>('agent');
 
   // الحفظ التلقائي — مؤشر الحالة الأخير للحفظ (يُحدّث كل 30 ثانية)
   const [autosaveTick, setAutosaveTick] = useState(0);
@@ -156,6 +173,27 @@ export const DashboardBuilder: React.FC = () => {
   // Pivot widget: عمود الأعمدة الثاني (columns= في pivot_table) — الصفوف من widgetXAxis والقيم من widgetYAxis
   const [widgetPivotColumn, setWidgetPivotColumn] = useState('');
   const [widgetAggregation, setWidgetAggregation] = useState<AggregationFunction>('sum');
+  /** شروط فلترة هذا العنصر (AND) — تُحفظ مع الأداة وتُطبّق قبل التجميع */
+  const [widgetFilters, setWidgetFilters] = useState<WidgetFilter[]>([]);
+  /** استثناء العنصر الحالي من فلتر اللوحة العام */
+  const [ignoreGlobalFilter, setIgnoreGlobalFilter] = useState(false);
+  /** لوحة إعدادات الفلتر العام للوحة */
+  const [showGlobalFilterPanel, setShowGlobalFilterPanel] = useState(false);
+  /** فلترة عابرة بنقرة على الرسم (لا تُحفظ) */
+  const [crossFilters, setCrossFilters] = useState<WidgetFilter[]>([]);
+  const [viewName, setViewName] = useState('');
+
+  // نقتصر على اللوحة الحالية: نقرة في لوحة لا تفلتر لوحة أخرى
+  useEffect(() => {
+    setCrossFilters([]);
+  }, [activeDashboard?.id]);
+
+  // صفوف مجموعات اللوحة تُجلب عند فتحها — الإقلاع يجلب الملخصات فقط
+  useEffect(() => {
+    const ids = (activeDashboard?.widgets || []).map(widget => widget.datasetId).filter(Boolean) as string[];
+    if (ids.length > 0) void ensureDatasetRows(ids);
+  }, [activeDashboard?.id, activeDashboard?.widgets.map(widget => widget.datasetId).join('|'), ensureDatasetRows]);
+
   // Geo/map widget state (folium-style: choropleth regions or lat/lng markers)
   const [geoMode, setGeoMode] = useState<'choropleth' | 'markers'>('choropleth');
   const [mapScope, setMapScope] = useState<'world' | 'middleEast' | 'europe' | 'africa' | 'asia' | 'americas' | 'country'>('world');
@@ -192,6 +230,21 @@ export const DashboardBuilder: React.FC = () => {
     return datasets.find(d => d.id === selectedDatasetId) || activeDataset || datasets[0];
   }, [datasets, selectedDatasetId, activeDataset]);
 
+  /**
+   * تبديل المجموعة يغيّر أعمدتها: شرط على عمود لم يبقَ لا يمكن أن يُطبَّق،
+   * وإبقاؤه يُنتج شارة فلترة لأثر لم يحدث. فيُسقط عند التبديل لا عند الحفظ.
+   */
+  const targetDatasetColumnsKey = (currentTargetDataset?.columns || []).map((column) => column.name).join('|');
+  useEffect(() => {
+    if (!showModal || !targetDatasetColumnsKey) return;
+    const names = new Set(targetDatasetColumnsKey.split('|'));
+    setWidgetFilters((prev) => {
+      const kept = prev.filter((filter) => !filter.column || names.has(filter.column));
+      return kept.length === prev.length ? prev : kept;
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [targetDatasetColumnsKey, showModal]);
+
   // Preselect the likely location column when opening the geo widget or changing dataset
   useEffect(() => {
     if (widgetType === 'geo' && currentTargetDataset?.columns?.length) {
@@ -224,7 +277,8 @@ export const DashboardBuilder: React.FC = () => {
         const numCol = currentTargetDataset.columns.find(c => c.type === 'float' || c.type === 'integer') || currentTargetDataset.columns[0];
         setWidgetYAxis(numCol.name);
       }
-      if (!kpiMetricColumn) {
+      // عمود المؤشر يتبع المجموعة: عمود قديم اختفى يعني قيمة KPI تُحسب من عمود غير موجود
+      if (!kpiMetricColumn || !currentTargetDataset.columns.some(c => c.name === kpiMetricColumn)) {
         const numCol = currentTargetDataset.columns.find(c => c.type === 'float' || c.type === 'integer') || currentTargetDataset.columns[0];
         setKpiMetricColumn(numCol.name);
       }
@@ -262,6 +316,8 @@ export const DashboardBuilder: React.FC = () => {
     setSelectedDatasetId(activeDataset?.id || datasets[0]?.id || '');
     setWidgetAggregation('sum');
     setIsCalculatingAgg(false);
+    setWidgetFilters([]);
+    setIgnoreGlobalFilter(false);
     setWidgetPivotColumn('');
     // Reset geo form state so stale values from a previous edit don't leak into the new widget
     setGeoMode('choropleth');
@@ -308,13 +364,26 @@ export const DashboardBuilder: React.FC = () => {
     setGeoJsonPropertyOptions(parsedGj?.candidateProperties || []);
     setWidgetYAxis(w.yAxis || '');
     setWidgetAggregation(w.aggregation || 'sum');
+    // نسخة جديدة من الشروط: تعديل الأداة لا يغيّر الشروط المحفوظة قبل الضغط على «حفظ»
+    setWidgetFilters((w.filters || []).map((filter) => ({ ...filter })));
+    setIgnoreGlobalFilter(!!w.ignoreGlobalFilter);
     setWidgetPivotColumn(w.pivotColumnField || '');
     setIsCalculatingAgg(false);
 
-    if (w.type === 'kpi' && w.kpiMetric) {
+    if (w.type === 'kpi' && w.kpiAuto) {
+      // مؤشر محسوب تلقائيًا: نعيد ضبط مصدره بدل تحويله إلى قيمة يدوية مجمّدة
+      setKpiMode('auto');
+      setKpiMetricColumn(w.kpiAuto.column);
+      setKpiMetricAgg(w.kpiAuto.aggregation);
+      setKpiPrefix(w.kpiMetric?.prefix || '');
+      setKpiSuffix(w.kpiMetric?.suffix || '');
+      setKpiLabel(w.kpiMetric?.label || '');
+    } else if (w.type === 'kpi' && w.kpiMetric) {
       setKpiMode('manual');
       setKpiManualValue(String(w.kpiMetric.value));
       setKpiLabel(w.kpiMetric.label);
+    }
+    if (w.type === 'kpi' && w.kpiMetric) {
       setKpiTrendPercent(w.kpiMetric.trendPercentage ?? 0);
       setKpiTrendDirection(w.kpiMetric.trendDirection ?? 'up');
     }
@@ -325,20 +394,28 @@ export const DashboardBuilder: React.FC = () => {
   const handleSaveWidget = () => {
     if (!activeDashboard || !currentTargetDataset) return;
 
+    // القيمة المحفوظة تُحسب بفلتر العنصر وحده؛ فلتر اللوحة العام يُعاد تطبيقه عند الرسم
+    // (renderableWidget) فيبقى الرقم صحيحًا عند تعطيله أو استثناء العنصر منه.
+    const ownFilters = widgetFilters.filter(isFilterComplete);
+
     let kpiMetric = undefined;
     if (widgetType === 'kpi') {
       if (kpiMode === 'auto') {
-        const rawValues = (currentTargetDataset.data || []).map(r => {
-          const val = r[kpiMetricColumn];
-          return typeof val === 'number' ? val : parseFloat(String(val).replace(/[\$,\s%]/g, '')) || 0;
-        });
-        const computed = computeMathematicalAggregation(rawValues, kpiMetricAgg);
+        // مؤشر الأداء يقرأ نفس صفوف الفلترة: بطاقة بفلتر وقيمة غير مفلترة تُضلّل أكثر من غياب الفلتر.
+        const computed = computeFilteredKpi(
+          currentTargetDataset.data || [],
+          kpiMetricColumn,
+          kpiMetricAgg,
+          ownFilters
+        ).value;
         const aggLabel = getAggregationLabel(kpiMetricAgg, language);
         kpiMetric = {
           value: `${kpiPrefix}${computed.toLocaleString()}${kpiSuffix ? ' ' + kpiSuffix : ''}`,
           label: kpiLabel || `${aggLabel} - ${kpiMetricColumn}`,
           trendPercentage: kpiTrendPercent,
           trendDirection: kpiTrendDirection,
+          prefix: kpiPrefix || undefined,
+          suffix: kpiSuffix || undefined,
         };
       } else {
         kpiMetric = {
@@ -367,8 +444,15 @@ export const DashboardBuilder: React.FC = () => {
           ? (widgetPivotColumn || undefined)
           : undefined,
       aggregation: widgetAggregation,
-      w: widgetType === 'kpi' ? 3 : 6,
-      h: widgetType === 'kpi' ? 1 : 2,
+      // الشروط الناقصة لا تُحفظ: فلتر بلا قيمة يُوهم بوجود قيد لم يُطبَّق
+      filters: widgetFilters.filter(isFilterComplete).map((filter) => ({ ...filter })),
+      // استثناء صريح فقط؛ الغياب يعني الخضوع للفلتر العام
+      ignoreGlobalFilter: ignoreGlobalFilter || undefined,
+      // مصدر مؤشر KPI التلقائي، ليُعاد حسابه عند تغيّر فلتر اللوحة
+      kpiAuto: widgetType === 'kpi' && kpiMode === 'auto' ? { column: kpiMetricColumn, aggregation: kpiMetricAgg } : undefined,
+      // الرسم يحتاج عرضًا كاملًا ليُقرأ بوضوح؛ المؤشر يبقى بطاقة صغيرة
+      w: widgetType === 'kpi' ? 3 : 12,
+      h: widgetType === 'kpi' ? 1 : 3,
       kpiMetric,
       ...(widgetType === 'geo'
         ? {
@@ -406,6 +490,59 @@ export const DashboardBuilder: React.FC = () => {
 
     setShowModal(false);
     setEditingWidgetId(null);
+  };
+
+  /**
+   * شروط العنصر التي تُطبّق فعلًا: مكتملة، وعمودها موجود فعلًا في مجموعة العنصر.
+   * الشارة تقرأ من هنا فلا تُعلن فلترة لم تُنفّذ.
+   */
+  const appliedFiltersFor = (widget: WidgetConfig): WidgetFilter[] => {
+    const columns = new Set(((datasets.find(d => d.id === widget.datasetId) || currentTargetDataset)?.columns || []).map(c => c.name));
+    return (widget.filters || []).filter(f => isFilterComplete(f) && (columns.size === 0 || columns.has(f.column)));
+  };
+  /**
+   * شروط الفلتر العام التي تُطبَّق على هذا العنصر فعلًا: مفعّلة للوحة،
+   * والعنصر لا يتجاهلها، وعمودها موجود في مجموعته.
+   */
+  const appliedGlobalFiltersFor = (widget: WidgetConfig): WidgetFilter[] => {
+    if (!widgetUsesGlobalFilter(widget, activeDashboard, crossFilters)) return [];
+    if (widget.ignoreGlobalFilter) return [];
+    const columns = new Set(((datasets.find(d => d.id === widget.datasetId) || currentTargetDataset)?.columns || []).map(c => c.name));
+    return [...activeGlobalFilters(activeDashboard), ...crossFilters]
+      .filter(f => isFilterComplete(f) && (columns.size === 0 || columns.has(f.column)));
+  };
+
+  /** صفوف مجموعة العنصر — مصدر إعادة حساب KPI بعد دمج الشروط */
+  const rowsForWidget = (widget: WidgetConfig) =>
+    (datasets.find(d => d.id === widget.datasetId) || activeDataset)?.data as Array<Record<string, unknown>> | undefined;
+
+  /** فلترة عابرة من الرسم: نفس العمود/القيمة مرة أخرى يلغيها */
+  const toggleCrossFilter = (column: string, value: string) => {
+    setCrossFilters(prev =>
+      prev.some(f => f.column === column && f.value === value)
+        ? prev.filter(f => !(f.column === column && f.value === value))
+        : [...prev, { id: `cross-${Date.now()}`, column, operator: 'eq' as const, value }]
+    );
+  };
+
+  /** الشارة تجمع العام والخاص — نفس ما يحسبه الرسم بالضبط */
+  const appliedFilterLabel = (widget: WidgetConfig): string =>
+    describeFilters([...appliedGlobalFiltersFor(widget), ...appliedFiltersFor(widget)], isAr ? 'ar' : 'en');
+
+  /**
+   * نسخة العنصر التي تُرسم: تحمل الشروط الفعلية (عام + خاص).
+   * مؤشر KPI المحسوب تلقائيًا يُعاد حسابه هنا حتى تتغير قيمته مع فلتر اللوحة.
+   */
+  const renderableWidget = (widget: WidgetConfig): WidgetConfig =>
+    resolveDashboardWidget(widget, activeDashboard, rowsForWidget, crossFilters);
+
+  /** مسح الشروط التي أفرغت رسمًا: شرط العنصر + الفلاتر العابرة في خطوة واحدة */
+  const clearFiltersFor = (widget: WidgetConfig) => {
+    if (!activeDashboard) return;
+    if ((widget.filters || []).length > 0) {
+      updateWidgetInDashboard(activeDashboard.id, { ...widget, filters: [] });
+    }
+    setCrossFilters([]);
   };
 
   // Quick mathematical function change directly on dashboard card with animated loading feedback
@@ -478,10 +615,28 @@ export const DashboardBuilder: React.FC = () => {
   };
 
   // Single Widget Export Handlers
+  /** سطر الشروط في ترويسة التصدير — رقم بلا شروطه يُقارَن بأرقام غير مفلترة */
+  const exportFilterCaption = (widget?: WidgetConfig): string => {
+    if (!widget) return '';
+    const filters = [...appliedGlobalFiltersFor(widget), ...appliedFiltersFor(widget)];
+    if (filters.length === 0) return '';
+    return `${isAr ? 'الشروط المطبَّقة' : 'Applied conditions'}: ${describeFilters(filters, isAr ? 'ar' : 'en')}`;
+  };
+
   const handleExportWidget = async (widgetId: string, widgetName: string, format: 'png' | 'pdf') => {
     setActiveWidgetExportMenuId(null);
     const element = document.getElementById(`widget-card-${widgetId}`);
     if (!element) return;
+
+    // الشروط تُطبع داخل الصورة نفسها، فلا تخرج لقطة تبدو «كل البيانات»
+    const caption = exportFilterCaption(activeDashboard?.widgets.find((widget) => widget.id === widgetId));
+    const captionNode = document.createElement('div');
+    if (caption) {
+      captionNode.textContent = caption;
+      captionNode.setAttribute('data-export-caption', 'true');
+      captionNode.style.cssText = 'font:10px/1.5 monospace;padding:4px 6px;color:#f1c21b;border-top:1px solid rgba(241,194,27,.45);background:transparent';
+      element.appendChild(captionNode);
+    }
 
     try {
       if (format === 'png') {
@@ -502,9 +657,11 @@ export const DashboardBuilder: React.FC = () => {
         isAr ? 'تعذر التقاط الرسم البياني.' : 'Failed to capture chart content.'
       );
     } finally {
+      captionNode.remove();
       setTimeout(() => setExportProgress(null), 1800);
     }
   };
+
 
   const [shareModalOpen, setShareModalOpen] = useState(false);
   const [shareImageData, setShareImageData] = useState<string | null>(null);
@@ -705,6 +862,12 @@ export const DashboardBuilder: React.FC = () => {
     ? (datasets.find(d => d.id === expandedWidget.datasetId) || activeDataset) || null
     : null;
 
+  /** مجموعة الفلتر العام: تُختار صراحةً أو تكون المجموعة النشطة — مصدر قائمة القيم */
+  const globalFilterDataset =
+    (activeDashboard?.globalFilter?.datasetId
+      ? datasets.find(d => d.id === activeDashboard.globalFilter?.datasetId)
+      : null) || activeDataset || null;
+
   // Preview statistical calculation value for the modal
   const sampleValues = (currentTargetDataset?.data || []).slice(0, 100).map(r => {
     const raw = r[widgetYAxis];
@@ -767,7 +930,7 @@ export const DashboardBuilder: React.FC = () => {
               onDoubleClick={() => setExpandedWidgetId(w.id)}
               title={isAr ? 'نقرة مزدوجة للعرض الموسّع' : 'Double-click to expand'}
             >
-              <KpiCard widget={w} />
+              <KpiCard widget={renderableWidget(w)} />
             </div>
           </div>
         ))}
@@ -929,6 +1092,24 @@ export const DashboardBuilder: React.FC = () => {
             <span>{isAr ? 'التخطيط' : 'Layout'}</span>
           </button>
 
+          {/* فلتر عام على مستوى اللوحة */}
+          <button
+            onClick={() => setShowGlobalFilterPanel(v => !v)}
+            data-testid="dashboard-global-filter-button"
+            className={`carbon-btn-secondary text-xs font-mono font-bold gap-1.5 ${
+              activeGlobalFilters(activeDashboard).length > 0 ? 'border-[#f1c21b] !text-[#f1c21b]' : ''
+            }`}
+            title={isAr ? 'فلتر عام يُطبَّق على كل عناصر اللوحة (ويمكن استثناء أي عنصر)' : 'Dashboard-wide filter applied to every widget (each widget can opt out)'}
+          >
+            <Filter className="w-3.5 h-3.5 text-[#f1c21b]" />
+            <span>
+              {isAr ? 'فلتر اللوحة' : 'Dashboard filter'}
+              {activeGlobalFilters(activeDashboard).length + crossFilters.length > 0
+                ? ` (${activeGlobalFilters(activeDashboard).length + crossFilters.length})`
+                : ''}
+            </span>
+          </button>
+
           {/* Smart Alerts Button */}
           <button
             onClick={() => {
@@ -1047,8 +1228,282 @@ export const DashboardBuilder: React.FC = () => {
         </div>
       </div>
 
+      {/* صفوف المجموعات تُحمَّل عند فتح اللوحة؛ نُعلن الجاري بدل رسم فارغ صامت */}
+      {activeDashboard && (() => {
+        const linked = new Set(activeDashboard.widgets.map(widget => widget.datasetId).filter(Boolean) as string[]);
+        const loading = datasets.filter(d => linked.has(d.id) && d.dataLoading);
+        const failed = datasets.filter(d => linked.has(d.id) && d.dataError);
+        if (loading.length === 0 && failed.length === 0) return null;
+        return (
+          <div data-testid="dashboard-rows-status" className="flex flex-wrap items-center gap-2 text-[11px] font-mono border border-[var(--cds-border-subtle)] bg-[var(--cds-layer-01)] px-3 py-1.5">
+            {loading.length > 0 ? (
+              <span className="text-[#f1c21b] inline-flex items-center gap-1.5">
+                <RefreshCw className="w-3 h-3 animate-spin" />
+                {isAr
+                  ? `جارٍ تحميل صفوف ${loading.length} مجموعة مرتبطة باللوحة…`
+                  : `Loading rows of ${loading.length} dataset(s) linked to this dashboard…`}
+              </span>
+            ) : null}
+            {failed.length > 0 ? (
+              <span className="text-[#da1e28]">
+                {isAr ? `تعذر تحميل: ${failed.map(d => d.name).join('، ')}` : `Failed: ${failed.map(d => d.name).join(', ')}`}
+              </span>
+            ) : null}
+          </div>
+        );
+      })()}
+
+      {/* الشروط المطبَّقة الآن: عامة + عابرة (بنقرة على الرسم) — بنص واحد قابل للإزالة */}
+      {(activeGlobalFilters(activeDashboard).length > 0 || crossFilters.length > 0) && (
+        <div
+          data-testid="dashboard-filter-chips"
+          data-export-ignore="true"
+          className="flex flex-wrap items-center gap-1.5 text-[10px] font-mono"
+        >
+          <span className="text-[var(--cds-text-03)] font-bold">{isAr ? 'الشروط المطبَّقة:' : 'Active conditions:'}</span>
+          {activeGlobalFilters(activeDashboard).map((filter) => (
+            <span key={filter.id} className="inline-flex items-center gap-1 border border-[#f1c21b]/50 bg-[#f1c21b]/10 text-[#f1c21b] px-1.5 py-0.5">
+              {'★'} {describeFilters([filter], isAr ? 'ar' : 'en')}
+              <button
+                onClick={() =>
+                  activeDashboard &&
+                  updateDashboard(activeDashboard.id, (dash) => ({
+                    ...dash,
+                    globalFilter: {
+                      enabled: dash.globalFilter?.enabled ?? false,
+                      datasetId: dash.globalFilter?.datasetId,
+                      filters: (dash.globalFilter?.filters || []).filter((item) => item.id !== filter.id),
+                    },
+                  }))
+                }
+                className="hover:text-white"
+                title={isAr ? 'إزالة شرط اللوحة' : 'Remove dashboard condition'}
+              >
+                ✕
+              </button>
+            </span>
+          ))}
+          {crossFilters.map((filter) => (
+            <span key={filter.id} className="inline-flex items-center gap-1 border border-[#33b1ff]/50 bg-[#33b1ff]/10 text-[#33b1ff] px-1.5 py-0.5">
+              {'⌖'} {describeFilters([filter], isAr ? 'ar' : 'en')}
+              <button
+                onClick={() => toggleCrossFilter(filter.column, filter.value || '')}
+                className="hover:text-white"
+                title={isAr ? 'إلغاء هذه النقرة' : 'Undo this click'}
+              >
+                ✕
+              </button>
+            </span>
+          ))}
+          <button
+            onClick={() => setCrossFilters([])}
+            className="px-1.5 py-0.5 border border-[var(--cds-border-subtle)] hover:border-[var(--cds-interactive-01)] text-[var(--cds-text-02)]"
+          >
+            {isAr ? 'إلغاء النقرات' : 'Clear clicks'}
+          </button>
+          <span className="text-[var(--cds-text-03)]">
+            {isAr
+              ? `يلتزم بها ${countWidgetsUsingGlobalFilter(activeDashboard.widgets, activeDashboard, crossFilters)} من ${activeDashboard.widgets.length} عنصرًا`
+              : `${countWidgetsUsingGlobalFilter(activeDashboard.widgets, activeDashboard, crossFilters)} of ${activeDashboard.widgets.length} widgets honour it`}
+          </span>
+        </div>
+      )}
+
       {/* New Dashboard Creation Form */}
       {showCreateForm && renderCreateForm()}
+
+      {/* لوحة إعداد الفلتر العام: شروط واحدة لكل اللوحة + تعطيل أو استثناء حسب العنصر */}
+      {showGlobalFilterPanel && activeDashboard && (
+        <div
+          className="bg-[var(--cds-layer-01)] border border-[var(--cds-border-strong)] p-4 space-y-3 shadow-md"
+          data-testid="dashboard-global-filter-panel"
+          data-export-ignore="true"
+        >
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div>
+              <div className="text-xs font-mono font-bold text-[var(--cds-text-01)] flex items-center gap-1.5">
+                <Filter className="w-3.5 h-3.5 text-[#f1c21b]" />
+                {isAr ? 'فلتر عام على كل اللوحة' : 'Dashboard-wide filter'}
+              </div>
+              <p className="text-[11px] text-[var(--cds-text-03)] mt-1">
+                {isAr
+                  ? 'شروط تُطبَّق قبل التجميع على كل عنصر تستطيع قراءتها، وتُضاف إلى فلتر العنصر الخاص. عدد العناصر الملتزمة: '
+                  : 'Conditions applied before aggregation to every widget that can read them, on top of each widget filter. Widgets honouring it: '}
+                <strong className="text-[#f1c21b]">
+                  {countWidgetsUsingGlobalFilter(activeDashboard.widgets, activeDashboard)}
+                </strong>
+                {' / '}
+                {activeDashboard.widgets.length}
+              </p>
+            </div>
+            <div className="flex items-center gap-3">
+              <label className="flex items-center gap-2 text-xs font-mono font-bold text-[var(--cds-text-01)] cursor-pointer">
+                <input
+                  type="checkbox"
+                  data-testid="dashboard-global-filter-enabled"
+                  checked={activeDashboard.globalFilter?.enabled ?? false}
+                  onChange={(e) =>
+                    updateDashboardSettings(activeDashboard.id, {
+                      globalFilter: {
+                        enabled: e.target.checked,
+                        filters: activeDashboard.globalFilter?.filters || [],
+                        datasetId: activeDashboard.globalFilter?.datasetId,
+                      },
+                    })
+                  }
+                  className="accent-[#f1c21b]"
+                />
+                <span>{isAr ? 'مفعّل' : 'Enabled'}</span>
+              </label>
+              <button
+                onClick={() => setShowGlobalFilterPanel(false)}
+                className="text-[var(--cds-text-02)] hover:text-white text-sm p-1"
+                title={isAr ? 'إغلاق' : 'Close'}
+              >
+                ✕
+              </button>
+            </div>
+          </div>
+
+          <WidgetFilterEditor
+            filters={activeDashboard.globalFilter?.filters || []}
+            onChange={(filters) =>
+              updateDashboardSettings(activeDashboard.id, {
+                globalFilter: {
+                  enabled: activeDashboard.globalFilter?.enabled ?? true,
+                  datasetId: activeDashboard.globalFilter?.datasetId,
+                  filters,
+                },
+              })
+            }
+            columns={globalFilterDataset?.columns || []}
+            rows={globalFilterDataset?.data || []}
+            isAr={isAr}
+            defaultColumn=""
+          />
+
+          {/* أثر كل شرط: على أي عنصر طُبِّق وأين جُهل — لا ادعاء فلترة شاملة */}
+          {describeConditionImpact(
+            activeGlobalFilters(activeDashboard),
+            activeDashboard.widgets,
+            (widget) => ((datasets.find(d => d.id === widget.datasetId)?.columns) || []).map((column) => column.name)
+          ).map(({ filter, appliedTo, skipped }) => {
+            const skippedNames = skipped
+              .map((id) => activeDashboard.widgets.find((widget) => widget.id === id))
+              .map((widget) => (widget ? (widget.titleAr || widget.title) : ''))
+              .filter(Boolean);
+            return (
+              <div key={filter.id} data-testid="filter-impact-row" className="flex flex-wrap items-center gap-2 text-[10px] font-mono bg-[var(--cds-layer-02)] border border-[var(--cds-border-subtle)] px-2 py-1">
+                <span className="text-[var(--cds-text-01)]">{describeFilters([filter], isAr ? 'ar' : 'en')}</span>
+                <span className="text-[#42be65]">
+                  {isAr ? `يُطبَّق على ${appliedTo.length} عنصر` : `applied to ${appliedTo.length} widgets`}
+                </span>
+                {skippedNames.length > 0 ? (
+                  <span className="text-[#f1c21b]" title={skippedNames.join('، ')}>
+                    {isAr
+                      ? `ويُتجاوز في ${skippedNames.length}: ${skippedNames.slice(0, 2).join('، ')}${skippedNames.length > 2 ? '…' : ''}`
+                      : `skipped on ${skippedNames.length}: ${skippedNames.slice(0, 2).join(', ')}${skippedNames.length > 2 ? '…' : ''}`}
+                  </span>
+                ) : null}
+              </div>
+            );
+          })}
+
+          {/* عروض محفظة: شروط اللوحة + شروط العناصر + استثناءاتها */}
+          <div className="border-t border-[var(--cds-border-subtle)] pt-2 space-y-1.5">
+            <div className="text-[11px] font-mono font-bold text-[var(--cds-text-02)]">
+              {isAr ? 'عروض محفوظة (Views)' : 'Saved views'}
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <input
+                value={viewName}
+                onChange={(e) => setViewName(e.target.value)}
+                placeholder={isAr ? 'اسم العرض…' : 'View name…'}
+                data-testid="saved-view-name"
+                className="carbon-input text-[11px] font-mono h-7 flex-1 min-w-[160px]"
+              />
+              <button
+                type="button"
+                data-testid="saved-view-save"
+                onClick={() => {
+                  if (!viewName.trim()) return;
+                  const view = captureSavedView(activeDashboard, viewName.trim());
+                  updateDashboardSettings(activeDashboard.id, {
+                    savedViews: [...(activeDashboard.savedViews || []), view],
+                  });
+                  setViewName('');
+                }}
+                className="carbon-btn-secondary text-[11px]"
+              >
+                {isAr ? 'احفظ العرض الحالي' : 'Save current view'}
+              </button>
+            </div>
+            {(activeDashboard.savedViews || []).length === 0 ? (
+              <p className="text-[10px] text-[var(--cds-text-03)]">
+                {isAr ? 'لا عروض محفوظة بعد — يُحفظ الفلتر العام وشروط العناصر معًا.' : 'No saved views yet — captures global and per-widget conditions together.'}
+              </p>
+            ) : (
+              <div className="flex flex-wrap gap-1.5">
+                {(activeDashboard.savedViews || []).map((view) => (
+                  <span key={view.id} className="inline-flex items-center gap-1 border border-[var(--cds-border-subtle)] bg-[var(--cds-layer-02)] px-2 py-0.5 text-[10px] font-mono">
+                    <button
+                      type="button"
+                      data-testid={`saved-view-${view.id}`}
+                      onClick={() => updateDashboard(activeDashboard.id, (dash) => ({ ...dash, ...applySavedView(dash, view) }))}
+                      className="text-[var(--cds-text-01)] hover:text-[var(--cds-interactive-01)]"
+                      title={isAr ? `تطبيق: ${view.name}` : `Apply: ${view.name}`}
+                    >
+                      {view.name}
+                      <span className="text-[var(--cds-text-03)]">
+                        {' '}
+                        ({view.globalFilter.filters.filter((filter) => isFilterComplete(filter)).length})
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        updateDashboardSettings(activeDashboard.id, {
+                          savedViews: (activeDashboard.savedViews || []).filter((item) => item.id !== view.id),
+                        })
+                      }
+                      className="text-[var(--cds-text-03)] hover:text-[#da1e28]"
+                      title={isAr ? 'حذف العرض' : 'Delete view'}
+                    >
+                      ✕
+                    </button>
+                  </span>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* استثناء عنصر من الفلتر العام */}
+          {activeDashboard.widgets.length > 0 && (
+            <div className="border-t border-[var(--cds-border-subtle)] pt-2">
+              <div className="text-[11px] font-mono font-bold text-[var(--cds-text-02)] mb-1">
+                {isAr ? 'استثناء عناصر من الفلتر العام:' : 'Exclude widgets from the global filter:'}
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-1">
+                {activeDashboard.widgets.map((w) => (
+                  <label
+                    key={w.id}
+                    className="flex items-center gap-2 text-[11px] font-mono text-[var(--cds-text-02)] cursor-pointer truncate"
+                    title={w.titleAr || w.title}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={!!w.ignoreGlobalFilter}
+                      onChange={(e) => updateWidgetInDashboard(activeDashboard.id, { ...w, ignoreGlobalFilter: e.target.checked || undefined })}
+                      className="accent-[#f1c21b]"
+                    />
+                    <span className="truncate">{w.titleAr || w.title}</span>
+                  </label>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Visualization Themes Palette Selector */}
       <div className="bg-[var(--cds-layer-01)] border border-[var(--cds-border-subtle)] p-3 flex flex-col lg:flex-row lg:items-center justify-between gap-3 shadow-md">
@@ -1214,6 +1669,17 @@ export const DashboardBuilder: React.FC = () => {
                             Y: <strong className="text-[var(--cds-text-02)]">{w.yAxis || 'value'}</strong> | X: <strong className="text-[var(--cds-text-02)]">{w.xAxis || w.categoryField || 'category'}</strong>
                           </span>
                         )}
+
+                        {/* شارة الفلترة: تُظهر الشرط المطبَّق فعلًا (عمود موجود في مجموعة العنصر) */}
+                        {appliedFilterLabel(w) ? (
+                          <span
+                            className="text-[10px] font-mono text-[#f1c21b] border border-[#f1c21b]/40 bg-[#f1c21b]/10 px-1.5 py-0.5 hidden sm:inline-flex items-center gap-1 max-w-[260px] truncate"
+                            title={appliedFilterLabel(w) || ''}
+                          >
+                            <Filter className="w-3 h-3 shrink-0" />
+                            <span className="truncate">{appliedFilterLabel(w)}</span>
+                          </span>
+                        ) : null}
                       </div>
                     </div>
 
@@ -1300,7 +1766,13 @@ export const DashboardBuilder: React.FC = () => {
                     onDoubleClick={() => setExpandedWidgetId(w.id)}
                     title={isAr ? 'نقرة مزدوجة للعرض الموسّع' : 'Double-click to expand'}
                   >
-                    <ChartFactory widget={w} dataset={widgetDataset} activeTheme={selectedTheme} />
+                    <ChartFactory
+                      widget={renderableWidget(w)}
+                      dataset={widgetDataset}
+                      activeTheme={selectedTheme}
+                      onPointClick={(column, value) => toggleCrossFilter(column, value)}
+                      onClearFilters={() => clearFiltersFor(w)}
+                    />
                   </div>
                 </div>
               );
@@ -1367,7 +1839,7 @@ export const DashboardBuilder: React.FC = () => {
         {/* Display Active Tab Component */}
         <div className="animate-in fade-in duration-200">
           {advancedToolTab === 'agent' && <AiAgentPanel />}
-          {advancedToolTab === 'forecast' && <ForecastingPanel />}
+          {advancedToolTab === 'forecast' && <ForecastingPanel extraFilters={crossFilters} />}
           {advancedToolTab === 'audio' && <AudioBriefingPanel />}
           {advancedToolTab === 'slides' && <SlidesExportPanel />}
         </div>
@@ -1418,7 +1890,7 @@ export const DashboardBuilder: React.FC = () => {
 
       {/* نافذة العرض الموسّع بالنقر المزدوج (R + KPI) — منفصلة عن الشبكة لتتزن على الشاشة كاملة */}
       <WidgetExpandedModal
-        widget={expandedWidget}
+        widget={expandedWidget ? renderableWidget(expandedWidget) : null}
         dataset={expandedDataset}
         onClose={() => setExpandedWidgetId(null)}
       />
@@ -1426,7 +1898,7 @@ export const DashboardBuilder: React.FC = () => {
       {/* Full Modal for Adding & Configuring New / Existing Widget */}
       {showModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-xs p-4 overflow-y-auto">
-          <div className="bg-[var(--cds-layer-02)] border border-[var(--cds-border-strong)] max-w-3xl w-full p-6 shadow-2xl space-y-5 rounded-lg my-8 max-h-[92vh] overflow-y-auto">
+          <div className="bg-[var(--cds-layer-02)] border border-[var(--cds-border-strong)] max-w-6xl w-full p-6 shadow-2xl space-y-5 rounded-lg my-8 max-h-[92vh] overflow-y-auto">
             {/* Modal Header */}
             <div className="flex items-center justify-between border-b border-[var(--cds-border-subtle)] pb-3">
               <div>
@@ -2139,6 +2611,34 @@ export const DashboardBuilder: React.FC = () => {
               )}
             </div>
 
+            {/* الفلترة مشتركة لكل أنواع العناصر: رسم، مؤشر KPI، خريطة، جدول محوري */}
+            <WidgetFilterEditor
+              filters={widgetFilters}
+              onChange={setWidgetFilters}
+              columns={currentTargetDataset?.columns || []}
+              rows={currentTargetDataset?.data || []}
+              isAr={isAr}
+              defaultColumn={widgetXAxis}
+            />
+
+            {/* تعطيل فلتر اللوحة العام لهذا العنصر وحده */}
+            {activeGlobalFilters(activeDashboard).length > 0 && (
+              <label className="flex items-start gap-2 border-t border-[var(--cds-border-subtle)] pt-3 text-[11px] font-mono text-[var(--cds-text-02)] cursor-pointer">
+                <input
+                  type="checkbox"
+                  data-testid="widget-ignore-global-filter"
+                  checked={ignoreGlobalFilter}
+                  onChange={(e) => setIgnoreGlobalFilter(e.target.checked)}
+                  className="accent-[#f1c21b] mt-0.5"
+                />
+                <span>
+                  {isAr ? 'استثناء هذا العنصر من فلتر اللوحة العام: ' : 'Exclude this widget from the dashboard filter: '}
+                  <strong className="text-[#f1c21b]">{describeFilters(activeGlobalFilters(activeDashboard), isAr ? 'ar' : 'en')}</strong>
+                  {isAr ? ' — سيبقى محترمًا لفلتره الخاص فقط.' : ' — its own filters still apply.'}
+                </span>
+              </label>
+            )}
+
             {/* Modal Actions */}
             <div className="flex items-center justify-between pt-4 border-t border-[var(--cds-border-subtle)]">
               <button
@@ -2190,7 +2690,7 @@ export const DashboardBuilder: React.FC = () => {
           <DataCinemaMode
             isOpen={showCinemaMode}
             onClose={() => setShowCinemaMode(false)}
-            widgets={activeDashboard.widgets}
+            widgets={activeDashboard.widgets.map((widget) => renderableWidget(widget))}
             datasets={datasets}
             activeTheme={selectedTheme}
           />

@@ -101,6 +101,14 @@ export interface Dataset {
   tags: string[];
   data: Record<string, any>[];
   profile?: DatasetProfile;
+  /** صفوف المجموعة محمّلة في الذاكرة؟ (الإقلاع يجلب الملخصات فقط) */
+  dataLoaded?: boolean;
+  /** طلب جلب الصفوف قيد التنفيذ */
+  dataLoading?: boolean;
+  /** فشل جلب الصفوف — يُعرض للمستخدم لا يُبتلع */
+  dataError?: string;
+  /** معاينة أول 50 صفًا (صفحة المجموعات) دون تحميل كل الصفوف */
+  sample?: Record<string, any>[];
 }
 
 export type FilterOperator =
@@ -182,6 +190,56 @@ export interface GeoJsonSource {
   uploadedAt: string;
 }
 
+export type WidgetFilterOperator =
+  | 'eq'
+  | 'neq'
+  | 'contains'
+  | 'not_contains'
+  | 'in'
+  | 'gt'
+  | 'gte'
+  | 'lt'
+  | 'lte'
+  | 'between'
+  | 'empty'
+  | 'not_empty';
+
+/**
+ * فلتر على عنصر لوحة (رسم بياني أو مؤشر): شرط واحد على عمود، ويُطبَّق على الصفوف
+ * قبل التجميع — فالأعمدة المحسوبة (المجموع/المتوسط) تُحسب من الصفوف المطابقة فقط.
+ */
+export interface WidgetFilter {
+  id: string;
+  column: string;
+  operator: WidgetFilterOperator;
+  /** قيمة واحدة، أو قيم مفصولة بفاصلة/فاصلة منقوطة في «في/ليس في»، أو الحد الأدنى في «بين» */
+  value?: string;
+  /** الحد الأعلى في «بين» فقط */
+  valueTo?: string;
+}
+
+/**
+ * فلتر عام على مستوى اللوحة: شروط تُضاف إلى شروط كل عنصر قبل الحساب،
+ * ويمكن تعطيله للوحة كلها أو لعنصر بعينه.
+ */
+export interface DashboardGlobalFilter {
+  /** مفتاح تعطيل/تشغيل الفلتر العام لكل اللوحة */
+  enabled: boolean;
+  filters: WidgetFilter[];
+  /** المجموعة التي تُستخرج منها قيم الأعمدة في الواجهة (اختياري) */
+  datasetId?: string;
+}
+
+/** لقطة مسمّاة من شروط اللوحة والعناصر — لإعادة استدعاء تحليل كامل بنقرة */
+export interface DashboardSavedView {
+  id: string;
+  name: string;
+  createdAt: string;
+  globalFilter: DashboardGlobalFilter;
+  widgetFilters: Record<string, WidgetFilter[]>;
+  ignoredWidgetIds: string[];
+}
+
 export interface WidgetConfig {
   id: string;
   title: string;
@@ -195,6 +253,12 @@ export interface WidgetConfig {
   pivotColumnField?: string;
   aggregation?: AggregationFunction;
   colorScheme?: string;
+  /** شروط الفلترة (AND) المطبَّقة على صفوف العنصر قبل التجميع — فارغة/غائبة = بلا فلترة */
+  filters?: WidgetFilter[];
+  /** يستثني هذا العنصر من فلتر اللوحة العام مع بقاء فلترته الخاصة */
+  ignoreGlobalFilter?: boolean;
+  /** مؤشر KPI المحسوب تلقائيًا: يُحفظ مصدره ليُعاد حسابه عند تغيّر فلتر اللوحة */
+  kpiAuto?: { column: string; aggregation: AggregationFunction };
   w: number; // grid columns width
   h: number; // grid height
   kpiMetric?: {
@@ -240,6 +304,10 @@ export interface Dashboard {
   description: string;
   descriptionAr?: string;
   widgets: WidgetConfig[];
+  /** فلتر عام يُطبَّق على كل العناصر ما لم تُستثنَ */
+  globalFilter?: DashboardGlobalFilter;
+  /** عروض محفوظة (شروط + استثناءات) لإعادة الاستخدام */
+  savedViews?: DashboardSavedView[];
   updatedAt: string;
   createdAt: string;
   autoRefreshIntervalSec?: number;

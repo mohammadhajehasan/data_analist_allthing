@@ -17,11 +17,14 @@ import {
   Database,
   CheckCircle,
 } from 'lucide-react';
+import { useActiveDatasetRows } from '../../hooks/useActiveDatasetRows';
 import { ResponsiveContainer, BarChart, Bar, XAxis, YAxis, Tooltip, Cell } from 'recharts';
 import { CARBON_PALETTE } from '../../components/charts/ChartFactory';
 
 export const ProfilingPage: React.FC = () => {
   const { activeDataset, language, t, aiSettings, setActiveTab } = useApp();
+  // التوصيف يُحسب على الصفوف — تُجلب عند الفتح
+  useActiveDatasetRows(activeDataset);
   const activeProviderConf = aiSettings.providers[aiSettings.activeProvider];
   const [selectedColumn, setSelectedColumn] = useState<string | null>(
     activeDataset?.columns?.[0]?.name || null

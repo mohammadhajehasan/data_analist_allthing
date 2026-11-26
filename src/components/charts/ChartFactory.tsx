@@ -31,6 +31,7 @@ import {
 // GIS upload/analysis icons for the GeoJSON source panel
 import { WidgetConfig, Dataset, AggregationFunction } from '../../types';
 import { buildPivotMatrix } from '../../utils/pivotTable';
+import { applyWidgetFilters, describeFilters, isFilterComplete } from '../../utils/widgetFilters';
 import { parseGeoJsonSource, computeGeoJsonAutoFit } from '../../utils/geoJson';
 import { ISO3_TO_ISO2_FULL } from '../../data/allCountries';
 import { fetchCountryBbox } from './CountryFocusLoader';
@@ -435,7 +436,11 @@ export const ChartFactory: React.FC<{
   activeTheme?: string;
   /** نمط النافذة الموسعة: ارتفاع مرن يملأ الحاوية بدل الـ h-56 الثابت */
   expanded?: boolean;
-}> = ({ widget, dataset, customData, activeTheme, expanded = false }) => {
+  /** نقرة على عنصر رسم: فلترة عابرة على مستوى اللوحة (cross-filter) */
+  onPointClick?: (column: string, value: string) => void;
+  /** زر مسح الشروط عند فراغ الرسم بسببها */
+  onClearFilters?: () => void;
+}> = ({ widget, dataset, customData, activeTheme, expanded = false, onPointClick, onClearFilters }) => {
   const { language, theme } = useApp();
   // #(live-verified) Crash when dataset is undefined (e.g., a chart widget in the
   // Slides tool references a deleted dataset) — instantly broke the app root.
@@ -486,8 +491,36 @@ export const ChartFactory: React.FC<{
   const yKey = widget.yAxis || dataset.columns.find(c => c.type === 'float' || c.type === 'integer')?.name || 'value';
   const aggFunc: AggregationFunction = widget.aggregation || 'sum';
 
+  /**
+   * فلترة صفوف العنصر قبل أي حساب: كل مسار في هذا الملف (تجميع، خريطة، توزيع،
+   * جدول محوري) يقرأ من هنا، فلا يمكن أن يعرض مسار رقمًا غير مفلتر.
+   */
+  const filteredRows = React.useMemo(
+    () => applyWidgetFilters(customData && customData.length > 0 ? customData : (dataset?.data || []), widget.filters),
+    [customData, dataset, widget.filters]
+  );
+  const filterActive = (widget.filters || []).some(isFilterComplete);
+
+  /** عمود النقرة = تصنيف الرسم؛ القيمة من نقطة Recharts الممرَّرة */
+  const clickColumn = widget.categoryField || widget.xAxis;
+  const handlePointClick = (state: any) => {
+    if (!onPointClick || !clickColumn) return;
+    const payload = state?.activePayload?.[0]?.payload;
+    const raw = payload && typeof payload === 'object'
+      ? payload[clickColumn] ?? payload.name ?? state?.activeLabel
+      : state?.activeLabel;
+    if (raw === undefined || raw === null || String(raw).trim() === '') return;
+    onPointClick(clickColumn, String(raw));
+  };
+  const handleSliceClick = (entry: any) => {
+    if (!onPointClick || !clickColumn) return;
+    const value = entry?.name ?? entry?.payload?.name ?? entry?.payload?.[clickColumn];
+    if (value === undefined || value === null || String(value).trim() === '') return;
+    onPointClick(clickColumn, String(value));
+  };
+
   const chartData = React.useMemo(() => {
-    const sourceRows = customData && customData.length > 0 ? customData : (dataset?.data || []);
+    const sourceRows = filteredRows.rows;
     if (!sourceRows || sourceRows.length === 0) return [];
 
     // Group values by xKey
@@ -547,13 +580,13 @@ export const ChartFactory: React.FC<{
           rawCount: count,
         };
       });
-  }, [widget, dataset, customData, xKey, yKey, aggFunc]);
+  }, [widget, dataset, customData, xKey, yKey, aggFunc, filteredRows]);
 
   /** Aggregated rows for geo widgets: {label, value, sum, avg, count} per location, sorted desc */
   const geoRows = React.useMemo(() => {
     const loc = widget.categoryField || ''; // builder UI picks the location column via xAxis/categoryField
     const metric = widget.yAxis || '';
-    const sourceRows = customData && customData.length > 0 ? customData : (dataset?.data || []);
+    const sourceRows = filteredRows.rows;
     if (!loc || !sourceRows || sourceRows.length === 0) return [];
     const groups: { [key: string]: { values: number[]; count: number } } = {};
     sourceRows.forEach(r => {
@@ -576,15 +609,15 @@ export const ChartFactory: React.FC<{
         count: g.count,
       }))
       .sort((a, b) => b.value - a.value);
-  }, [widget.categoryField, widget.yAxis, dataset, customData, aggFunc]);
+  }, [widget.categoryField, widget.yAxis, dataset, customData, aggFunc, filteredRows]);
 
   const yField = yKey;
   const aggTitle = getAggregationLabel(aggFunc, language);
 
   /** توزيع موزّع (Histogram) من القيم الخام — عدد الصناديق √N محكوم بين 5 و 15 */
   const histogramBins = React.useMemo(
-    () => computeHistogramBins(customData && customData.length > 0 ? customData : (dataset?.data || []), yKey),
-    [dataset, customData, yKey, widget.id, widget.type]
+    () => computeHistogramBins(filteredRows.rows, yKey),
+    [dataset, customData, yKey, widget.id, widget.type, filteredRows]
   );
 
   const CustomTooltip = ({ active, payload, label }: any) => {
@@ -627,7 +660,7 @@ export const ChartFactory: React.FC<{
     const loc = widget.categoryField || '';
     const metric = widget.yAxis || '';
     const canAutofix = !loc && !!guessGeoLocationColumn(dataset?.columns);
-    const rowSample = (dataset?.data || []).slice(0, 6).map(r => String(r[loc] ?? '')).filter(Boolean).join('، ');
+    const rowSample = filteredRows.rows.slice(0, 6).map(r => String(r[loc] ?? '')).filter(Boolean).join('، ');
     return (
       <div className="h-full min-h-[200px] flex flex-col items-center justify-center gap-2 text-center px-4" dir={language === 'ar' ? 'rtl' : 'ltr'}>
         <Globe className="w-7 h-7 text-[var(--cds-interactive-01)]" />
@@ -660,11 +693,38 @@ export const ChartFactory: React.FC<{
   };
 
   const renderChart = () => {
+    // رسم فارغ بسبب الشروط يُشرح لا يُترك كعطل بيانات، مع مخرج بنقرة
+    if (filterActive && filteredRows.kept === 0) {
+      return (
+        <div data-testid="chart-empty-filtered" className="h-full flex flex-col items-center justify-center gap-2 p-4 text-center">
+          <p className="text-xs font-mono font-bold text-[var(--cds-text-01)]">
+            {language === 'ar' ? 'لا صفوف مطابقة لهذه الشروط' : 'No rows match these conditions'}
+          </p>
+          <p className="text-[10px] font-mono text-[var(--cds-text-03)] max-w-md">
+            {describeFilters(widget.filters, language === 'ar' ? 'ar' : 'en')}
+          </p>
+          <p className="text-[10px] font-mono text-[var(--cds-text-03)]">
+            {language === 'ar'
+              ? `0 من ${filteredRows.total.toLocaleString()} صفًا`
+              : `0 of ${filteredRows.total.toLocaleString()} rows`}
+          </p>
+          {onClearFilters ? (
+            <button
+              type="button"
+              onClick={onClearFilters}
+              className="mt-1 px-2.5 h-7 text-[10px] font-mono border border-[var(--cds-border-strong)] hover:border-[var(--cds-interactive-01)] hover:text-[var(--cds-interactive-01)] text-[var(--cds-text-02)]"
+            >
+              {language === 'ar' ? 'عرض بلا هذه الشروط' : 'Show without these conditions'}
+            </button>
+          ) : null}
+        </div>
+      );
+    }
     switch (widget.type) {
       case 'bar':
         return (
           <ResponsiveContainer width="100%" height="100%">
-            <BarChart data={chartData} margin={{ top: 24, right: 10, left: -5, bottom: 48 }}>
+            <BarChart data={chartData} margin={{ top: 24, right: 10, left: -5, bottom: 48 }} onClick={handlePointClick}>
               <CartesianGrid strokeDasharray="2 2" stroke={gridStroke} vertical={false} />
               <XAxis
                 dataKey="name"
@@ -699,7 +759,7 @@ export const ChartFactory: React.FC<{
       case 'line':
         return (
           <ResponsiveContainer width="100%" height="100%">
-            <LineChart data={chartData} margin={{ top: 24, right: 10, left: -5, bottom: 25 }}>
+            <LineChart data={chartData} margin={{ top: 24, right: 10, left: -5, bottom: 25 }} onClick={handlePointClick}>
               <CartesianGrid strokeDasharray="2 2" stroke={gridStroke} vertical={false} />
               <XAxis dataKey="name" stroke={axisStroke} fontSize={10} fontFamily="IBM Plex Mono, monospace" tickLine={false} />
               <YAxis stroke={axisStroke} fontSize={10} fontFamily="IBM Plex Mono, monospace" tickLine={false} axisLine={false} domain={yHeadroomDomain} />
@@ -721,7 +781,7 @@ export const ChartFactory: React.FC<{
       case 'timeseries':
         return (
           <ResponsiveContainer width="100%" height="100%">
-            <AreaChart data={chartData} margin={{ top: 10, right: 10, left: -5, bottom: 25 }}>
+            <AreaChart data={chartData} margin={{ top: 10, right: 10, left: -5, bottom: 25 }} onClick={handlePointClick}>
               <defs>
                 <linearGradient id="timeColor" x1="0" y1="0" x2="0" y2="1">
                   <stop offset="5%" stopColor={primaryColor} stopOpacity={0.5} />
@@ -771,7 +831,7 @@ export const ChartFactory: React.FC<{
       case 'area':
         return (
           <ResponsiveContainer width="100%" height="100%">
-            <AreaChart data={chartData} margin={{ top: 10, right: 10, left: -5, bottom: 25 }}>
+            <AreaChart data={chartData} margin={{ top: 10, right: 10, left: -5, bottom: 25 }} onClick={handlePointClick}>
               <defs>
                 <linearGradient id="carbonColorGrad" x1="0" y1="0" x2="0" y2="1">
                   <stop offset="5%" stopColor={primaryColor} stopOpacity={0.7} />
@@ -800,6 +860,7 @@ export const ChartFactory: React.FC<{
             <PieChart>
               <Tooltip content={<CustomTooltip />} />
               <Pie
+                onClick={handleSliceClick}
                 data={chartData}
                 dataKey="value"
                 nameKey="name"
@@ -990,7 +1051,7 @@ export const ChartFactory: React.FC<{
 
         if (isMarkerMode) {
           // Real coordinates (lat/lng) -> scattergeo markers, folium-style
-          const pts = (dataset?.data || [])
+          const pts = filteredRows.rows
             .map(r => {
               const la = parseFloat(String(r[latCol] ?? '').replace(/[^\d.\-+eE]/g, ''));
               const lo = parseFloat(String(r[lonCol] ?? '').replace(/[^\d.\-+eE]/g, ''));
@@ -1416,7 +1477,7 @@ export const ChartFactory: React.FC<{
 
       case 'pivot': {
         /** جدول محوري: index (xKey) × columns (pivotColumnField) × aggfunc (yKey) — خلايا ملوّنة بالشدّة */
-        const sourceRows = customData && customData.length > 0 ? customData : (dataset?.data || []);
+        const sourceRows = filteredRows.rows;
         const pivot = buildPivotMatrix(sourceRows, xKey, widget.pivotColumnField || '', yKey, aggFunc);
         const allCellVals = pivot.values.flat().filter((v): v is number => v !== null);
         const cellMax = Math.max(1, ...allCellVals.map(v => Math.abs(v)));

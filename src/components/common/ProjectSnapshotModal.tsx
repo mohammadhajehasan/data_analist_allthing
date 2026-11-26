@@ -44,13 +44,15 @@ export const ProjectSnapshotModal: React.FC = () => {
 
   if (!isSnapshotModalOpen) return null;
 
-  const handleExport = () => {
+  const handleExport = async () => {
     setIsProcessing(true);
-    setTimeout(() => {
-      exportProjectSnapshot(snapshotName, snapshotDescription);
-      setIsProcessing(false);
+    try {
+      // اللقطة تُجهّز صفوف كل المجموعات غير المحمّلة قبل التنزيل
+      await exportProjectSnapshot(snapshotName, snapshotDescription);
       setIsSnapshotModalOpen(false);
-    }, 400);
+    } finally {
+      setIsProcessing(false);
+    }
   };
 
   const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
