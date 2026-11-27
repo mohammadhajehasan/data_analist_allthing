@@ -25,6 +25,7 @@ import {
   Inbox,
   Server,
   BookOpen,
+  Scale,
 } from 'lucide-react';
 import { DiscussionsBadge } from './DiscussionsBadge';
 import { SnapshotBadge } from './SnapshotBadge';
@@ -65,6 +66,7 @@ const SidebarNavList: React.FC<{ isCollapsed?: boolean; isMobile?: boolean; onNa
     { id: 'workflow', label: t.nav.workflow, icon: Workflow, badge: 'Agent' },
     { id: 'reports', label: t.nav.reports, icon: FileText },
     { id: 'intelligence', label: t.nav.intelligence, icon: Sparkles, badge: '20×' },
+    { id: 'decisions', label: t.nav.decisions, icon: Scale, badge: 'OR' },
     { id: 'audit', label: t.nav.audit, icon: ShieldAlert },
     { id: 'admin', label: t.nav.admin, icon: Settings },
     { id: 'developer', label: t.nav.developer, icon: Contact },

@@ -11,6 +11,12 @@ import { getUserDataset, listUserDatasets, type StoredDatasetRow } from '../data
 
 /** سقف الصفوف الذي تدخله أي أداة (حماية معالج + خصوصية). */
 export const MAX_ANALYST_ROWS = 5000;
+/**
+ * سقف صفحات القرارات: النموذج يُبنى على الأصناف لا على الصفوف، فقصّ 60 ألف
+ * صف إلى 5 آلاف كان يقيس اليقين على عيّنة صغيرة بلا إعلان. الحد الأعلى هنا
+ * لحماية الذاكرة فقط، ويُعلن أي قصّ في الواجهة والشهادة.
+ */
+export const MAX_DECISION_ROWS = 200_000;
 /** سقف نقاط السلسلة الزمنية (أعلى من اللازم للكشف الموسمي). */
 export const MAX_SERIES_POINTS = 2000;
 
@@ -158,14 +164,18 @@ export async function listDatasetSummaries(userId: string): Promise<DatasetSumma
  * تحميل مجموعة المستخدم: بالمعرّف إن مُرّر، وإلا أحدث مجموعة.
  * `null` تعني «لا توجد بيانات» — وهذا فرق مهم عن «فشل».
  */
-export async function loadDatasetSource(userId: string, datasetId?: string): Promise<DatasetSource | null> {
+export async function loadDatasetSource(
+  userId: string,
+  datasetId?: string,
+  cap: number = MAX_ANALYST_ROWS
+): Promise<DatasetSource | null> {
   const stored = datasetId
     ? await getUserDataset(userId, datasetId)
     : (await listUserDatasets(userId))[0];
   if (!stored) return null;
   const parsed = parsePayload(stored);
   if (!parsed.data.length) return null;
-  const { rows, truncated } = capRows(parsed.data, MAX_ANALYST_ROWS);
+  const { rows, truncated } = capRows(parsed.data, Math.max(1, cap));
   const columns = parsed.columns.length ? parsed.columns : inferColumns(rows);
   return {
     id: stored.id,

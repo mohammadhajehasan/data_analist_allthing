@@ -10,10 +10,11 @@ import React, { useMemo, useState } from 'react';
 import {
   BarChart2, BookOpen, Bot, ChevronDown, Compass, Contact, Cpu, Database, FileText,
   Gauge, GitBranch, HelpCircle, Inbox, LayoutDashboard, Lock, MessagesSquare,
-  Search, Server, Settings, Shapes, ShieldAlert, ShieldCheck, Sparkles, Table,
+  Scale, Search, Server, Settings, Shapes, ShieldAlert, ShieldCheck, Sparkles, Table,
   Terminal, Workflow,
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
+import { DecisionsGuide } from './DecisionsGuide';
 
 type Category = 'data' | 'analyze' | 'build' | 'automate' | 'govern' | 'help';
 
@@ -236,6 +237,31 @@ const PAGES: PageDoc[] = [
     // بلا تلميح: الخطوة الرابعة أعلاه تقول «راجع السجل واحفظ الإثبات»، وقسم الدليل يشرحه.
   },
   {
+    id: 'decisions',
+    ar: 'القرارات (بحوث العمليات)',
+    en: 'Decisions (operations research)',
+    icon: Scale,
+    category: 'analyze',
+    summaryAr: 'بياناتك + متطلباتك ← قرار رياضي أفضل، مع إثبات رقمي لأي متطلب يحكم القرار وبكم يساوي تخفيفه.',
+    summaryEn: 'Your data + your requirements → a mathematically best decision, with numbers proving which requirement drives it.',
+    howAr: 'القالب يحوّل أعمدة بياناتك إلى نموذج خطي (متغيّرات، هدف، قيود)، ويحلّه محلّل HiGHS داخل عامل منفصل عن خادم الويب. لكل متطلب تُعرض القيمة المتحقّقة والفائض وهل هو ملزِم، وقيمة الظل: تغيّر الهدف مقابل إرخائه وحدة واحدة. وعند تعارض المتطلبات يُعطَّل كل متطلب بدوره ويُعاد الحلّ حتى يُسمّى المتطلب المسؤول.',
+    howEn: 'The template turns your columns into a linear model (variables, objective, constraints), solved by HiGHS in a worker outside the web server. For each requirement you see achieved value, slack, binding status, and its shadow price: the objective change per unit relaxed. When requirements conflict, each one is disabled and re-solved until the responsible requirement is named.',
+    stepsAr: [
+      'اختر مجموعة بيانات وارفعها إن لم تكن موجودة',
+      'اختر نوع القرار وحدّد أعمدة القالب',
+      'ابنِ النموذج ثم عدّل المتطلبات وقيمها',
+      'احلل واقرأ القرار وأي متطلب يحكمه',
+    ],
+    stepsEn: [
+      'Pick a dataset (upload it first if needed)',
+      'Choose the decision type and map its columns',
+      'Build the model, then edit requirements and values',
+      'Solve and read the decision plus the driving requirement',
+    ],
+    useAr: ['كم ننتج من كل صنف ضمن السعة؟', 'من أي مصنع نرسل لكل عميل؟', 'أي متطلب يكلّفنا أكثر إن تشدّد؟'],
+    useEn: ['How much of each product within capacity?', 'Which plant ships to which customer?', 'Which requirement costs most if tightened?'],
+  },
+  {
     id: 'workflow',
     ar: 'سير العمل والأتمتة',
     en: 'Workflows & automation',
@@ -452,6 +478,7 @@ export const PlatformInfoPage: React.FC = () => {
               {[
                 // عدد الصفحات يُعرض حيًّا في عنوان الكتالوج، فلا يُكرَّر هنا كرقم ثابت.
                 { ar: '20 محرّكًا تحليليًا', en: '20 analyst engines' },
+                { ar: 'محلّل HiGHS للقرارات', en: 'HiGHS decision solver' },
                 { ar: '9 طبقات فحص SQL', en: '9 SQL safety layers' },
                 { ar: 'دورتان أدوات للمساعد', en: '2 copilot tool rounds' },
               ].map((s) => (
@@ -610,6 +637,9 @@ export const PlatformInfoPage: React.FC = () => {
           })}
         </div>
       </section>
+
+      {/* شرح مفصّل لصفحة القرارات: تبويبًا وحقلًا، بأمثلة ولقطات من تجربة 250,000 صف */}
+      <DecisionsGuide ar={isAr} />
 
       {/* General tools */}
       <section className="rounded-xl border border-[var(--cds-border-subtle)] bg-[var(--cds-layer-01)] p-5">

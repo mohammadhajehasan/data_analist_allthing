@@ -13,6 +13,8 @@ import {
   formatEvidenceForPrompt,
   formatToolFollowUpPrompt,
   mergeEvidence,
+  optimizationIntent,
+  prepareOptimization,
   runAnalystTool,
   runAnalystTools,
   runToolLoop,
@@ -93,6 +95,47 @@ describe('copilotTools — تنفيذ الأدوات', () => {
     const evidence = runAnalystTool('proof', ctx);
     expect(evidence?.tool).toBe('proof');
     expect(evidence?.summary.length).toBeGreaterThan(3);
+  });
+});
+
+describe('copilotTools — أداة optimize (من محلّل القرارات لا من التخمين)', () => {
+  const productionRows = [
+    { category: 'A', profit: 10, hours: 1 },
+    { category: 'B', profit: 18, hours: 2 },
+    { category: 'C', profit: 7, hours: 1 },
+  ];
+
+  it('لا تُصدر دليلًا حين لا يوجد حلّ محسوب', () => {
+    expect(runAnalystTool('optimize', { message: 'كيف أوزّع الإنتاج؟' })).toBeNull();
+    expect(detectAnalystTools('كيف أوزّع الإنتاج؟', { message: 'كيف أوزّع الإنتاج؟' })).not.toContain('optimize');
+  });
+
+  it('يحلّ النموذج فعلًا ويذكر الحالة والفجوة وقيمة الظل', async () => {
+    const prepared = await prepareOptimization({
+      rows: productionRows,
+      datasetName: 'إنتاج تجريبي',
+      message: 'كيف أوزّع الإنتاج على الطاقات؟',
+    });
+    expect(prepared).not.toBeNull();
+    expect(prepared!.summary.status).toBe('optimal');
+    expect(Number.isFinite(prepared!.summary.objective as number)).toBe(true);
+
+    const evidence = runAnalystTool('optimize', { message: 'كيف أوزّع الإنتاج؟', optimization: prepared! });
+    expect(evidence?.tool).toBe('optimize');
+    expect(evidence?.tone).toBe('ok');
+    // الأرقام المعروضة هي أرقام الحلّ نفسه، لا أرقام جديدة من النموذج اللغوي.
+    expect(evidence!.details.join(' ')).toContain(`قيمة الهدف عند الحلّ: ${prepared!.summary.objective!.toLocaleString('en-US', { maximumFractionDigits: 2 })}`);
+    expect(evidence!.details.join(' ')).toContain('الفجوة');
+    expect(evidence!.details.join(' ')).toContain('قيمة الظل');
+    expect(evidence!.summary).toContain('إنتاج تجريبي');
+  });
+
+  it('يكشف نيّة القرار ويشغّل الأداة حين تكون النتيجة جاهزة', async () => {
+    expect(optimizationIntent('كيف أوزّع الشحنات بين المدن؟')).toBe(true);
+    expect(optimizationIntent('كم إيراد أمس؟')).toBe(false);
+    const prepared = await prepareOptimization({ rows: productionRows });
+    const tools = detectAnalystTools('كيف أوزّع الإنتاج؟', { message: 'كيف أوزّع الإنتاج؟', optimization: prepared! });
+    expect(tools).toContain('optimize');
   });
 });
 

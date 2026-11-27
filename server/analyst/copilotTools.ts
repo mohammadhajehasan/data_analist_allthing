@@ -37,6 +37,11 @@ import { buildOnboardingBrief } from './firstTenMinutes';
 import { arbitrate, type AnalysisClaim } from './arbiter';
 import { buildWeeklyReport, type WeeklySignal } from './weeklyNarrative';
 import { explainModel, type FeatureImportance } from './modelExplanation';
+import type { DecisionModel } from '../decisions/model';
+import type { DecisionSummary } from '../decisions/compare';
+import type { DecisionStatus } from '../decisions/solver';
+import type { DecisionTemplateId, TemplateRoles } from '../decisions/templates';
+import type { DatasetSource } from './sources';
 
 export type AnalystToolId =
   | 'metrics'
@@ -58,7 +63,8 @@ export type AnalystToolId =
   | 'onboarding'
   | 'arbiter'
   | 'weekly'
-  | 'explain-model';
+  | 'explain-model'
+  | 'optimize';
 
 export interface CopilotEvidence {
   tool: AnalystToolId;
@@ -68,6 +74,24 @@ export interface CopilotEvidence {
   details: string[];
   /** بيانات منظمة للعرض التفصيلي (لا تُحقن في التعليمات كاملة). */
   data?: unknown;
+}
+
+/**
+ * نتيجة محلّل القرارات (HiGHS) محسوبة مسبقًا على البيانات النشطة.
+ *
+ * لماذا تُحقن لا تُحسب داخل الأداة: `solveCompiled` غير متزامن، وأدوات المساعد
+ * متزامنة. الفصل يضمن أيضًا أن الأداة لا تستطيع إخراج رقم لم يحلّه المحلّل.
+ */
+export interface DecisionOptimization {
+  summary: DecisionSummary;
+  template: DecisionTemplateId | 'custom';
+  datasetName: string;
+  rowsUsed: number;
+  via: 'worker' | 'inline';
+  solverVersion: string | null;
+  solverMs: number;
+  /** افتراضات القالب (أعمدة اختيرت تلقائيًّا) — تُعرض مع القرار ولا تُخفى. */
+  assumptions: string[];
 }
 
 export interface CopilotContext {
@@ -97,6 +121,18 @@ export interface CopilotContext {
   golden?: GoldenCase[];
   /** عقود تشغيل سابقة (إن توفّرت) لبناء سلسلة الإثبات. */
   lastQuery?: { sql?: string; filters?: Array<{ column: string; operator: string; value: string }>; updatedAt?: string | null };
+  /** قرار محلّل HiGHS على المجموعة النشطة — وجوده وحده يفعّل أداة optimize. */
+  optimization?: DecisionOptimization;
+}
+
+/**
+ * كشف نيّة قرار تشغيلي (إنتاج/توزيع/مزيج/تخصيص).
+ * يُستخدم في الخادم ليُحلّ النموذج مرة واحدة قبل السؤال، فلا يُثقل كل سؤال بحلّ.
+ */
+export function optimizationIntent(message: string): boolean {
+  return /(توزيع|إنتاج|انتاج|شحن|مزيج|تخصيص|مخزون|كميات|أمثل|امثل|optimal|optimis|optimiz|production|allocation|distribut|shipping|assignment|transport)/i.test(
+    String(message || '')
+  );
 }
 
 /** قواعد الكشف: كل نيّة ← الأدوات التي تُشغَّل قبل الإجابة. */
@@ -110,6 +146,7 @@ const INTENT_RULES: Array<{ tool: AnalystToolId; pattern: RegExp }> = [
   { tool: 'rigor', pattern: /(معنوي|دلالة|فرق|أفضل|افضل|significant|p-value|ثقة|confidence)/i },
   { tool: 'experiment', pattern: /(a\/b|اختبار|تجربة|experiment|test group|تحويل)/i },
   { tool: 'scenario', pattern: /(ماذا لو|what if|رفعنا|خفضنا|سعر|price|سيناريو|scenario)/i },
+  { tool: 'optimize', pattern: /(توزيع|إنتاج|انتاج|شحن|مزيج|تخصيص|مخزون|أمثل|امثل|optimal|production|allocation|distribut|shipping|assignment|transport)/i },
   { tool: 'lineage', pattern: /(احذف|حذف|أعمدة|عمود|schema|lineage|ينكسر|break|rename)/i },
   { tool: 'workflow', pattern: /(أتمت|اتمت|workflow|سير العمل|automation|جدول|schedule)/i },
   { tool: 'eval', pattern: /(دقة|تقييم|accuracy|evaluation|golden|انحدار|regression)/i },
@@ -139,6 +176,7 @@ export function detectAnalystTools(message: string, ctx: CopilotContext = { mess
     if (tool === 'cross-check') return !!ctx.crossCheck;
     if (tool === 'workflow') return !!ctx.workflow;
     if (tool === 'scenario') return !!ctx.scenario;
+    if (tool === 'optimize') return !!ctx.optimization;
     if (tool === 'explain-model') return !!ctx.modelFeatures?.length;
     if (tool === 'weekly') return !!ctx.signals?.length;
     if (tool === 'arbiter') return !!ctx.claims?.length;
@@ -153,7 +191,7 @@ export const ANALYST_TOOL_IDS: AnalystToolId[] = [
   'metrics', 'metric-conflicts', 'cross-check', 'dossier', 'memory',
   'anomaly', 'rigor', 'experiment', 'clarify', 'proof',
   'chart-critic', 'scenario', 'lineage', 'workflow', 'eval',
-  'pii', 'onboarding', 'arbiter', 'weekly', 'explain-model',
+  'pii', 'onboarding', 'arbiter', 'weekly', 'explain-model', 'optimize',
 ];
 
 const TOOL_LABELS: Record<AnalystToolId, string> = {
@@ -177,6 +215,7 @@ const TOOL_LABELS: Record<AnalystToolId, string> = {
   arbiter: 'الحكم بين تحليلين',
   weekly: 'السرد الأسبوعي',
   'explain-model': 'تفسير النموذج',
+  optimize: 'القرار الأمثل (OR)',
 };
 
 export function toolLabel(tool: AnalystToolId): string {
@@ -343,6 +382,57 @@ export function runAnalystTool(tool: AnalystToolId, ctx: CopilotContext): Copilo
           data: result,
         };
       }
+      case 'optimize': {
+        // لا حلّ محسوب ← لا دليل. هذه أهم قاعدة في الأداة: المساعد لا يستطيع
+        // اختراع كمية أو ربح لأن مصدرها الوحيد كائن نتيجة محلّل حقيقي.
+        const prepared = ctx.optimization;
+        if (!prepared) return null;
+        const s = prepared.summary;
+        const STATUS_AR: Record<DecisionStatus, string> = {
+          optimal: 'أمثلية مُثبتة',
+          feasible: 'حلّ ممكن غير مُثبت الأمثلية',
+          infeasible: 'متطلبات متناقضة — لا حلّ',
+          unbounded: 'الهدف غير محدود',
+          time_limit: 'انتهت المهلة قبل إغلاق الفجوة',
+          error: 'فشل المحلّل',
+        };
+        const fmt = (value: number, digits = 2) => value.toLocaleString('en-US', { maximumFractionDigits: digits });
+        const details: string[] = [
+          `الحالة: ${s.status} — ${STATUS_AR[s.status]}. الهدف: ${s.direction === 'max' ? 'تعظيم' : 'تصغير'} «${s.objectiveLabel}».`,
+        ];
+        if (s.objective !== null) details.push(`قيمة الهدف عند الحلّ: ${fmt(s.objective)}`);
+        details.push(
+          s.gap === null
+            ? 'الفجوة: غير منطبقة (مسألة خطية بلا متغيّرات صحيحة).'
+            : `الفجوة: ${(s.gap * 100).toFixed(2)}%${s.gap <= 1e-6 ? ' — الحلّ مُثبت الأمثلية' : ' — الحلّ أفضل ما أُثبت، وقد يوجد أفضل'}`
+        );
+        for (const req of s.ranked.filter((r) => r.binding).slice(0, 4)) {
+          details.push(
+            `متطلب ملزِم: «${req.label}» — المطلوب ${fmt(req.rhs)} والمتحقّق ${fmt(req.achieved)}` +
+              (req.shadowPrice === null || req.shadowPrice === 0
+                ? ' (بلا قيمة ظل: أثره على الهدف غير معرّف لهذا النوع)'
+                : ` • قيمة الظل ${fmt(req.shadowPrice, 4)} لكل وحدة إرخاء`)
+          );
+        }
+        for (const line of s.decision.slice(0, 4)) {
+          details.push(`القرار: ${line.label} = ${fmt(line.value, 4)}${line.unit ? ` ${line.unit}` : ''}`);
+        }
+        if (s.conflict) details.push(s.conflict.text);
+        details.push(...prepared.assumptions.map((a) => `افتراض: ${a}`));
+        details.push(...s.warnings.slice(0, 2));
+
+        return {
+          tool,
+          title: `القرار الأمثل: ${STATUS_AR[s.status]}`,
+          tone: s.status === 'optimal' ? 'ok' : s.status === 'feasible' || s.status === 'time_limit' ? 'warn' : 'bad',
+          summary:
+            `${s.objectiveLabel}${s.objective === null ? '' : ` = ${fmt(s.objective)}`} • ` +
+            `${prepared.template === 'custom' ? 'نموذج محفوظ' : `قالب ${prepared.template}`} على «${prepared.datasetName}» ` +
+            `(${prepared.rowsUsed.toLocaleString('en-US')} صفًا) • ${prepared.solverMs} ms عبر ${prepared.via}`,
+          details,
+          data: { summary: s, template: prepared.template, solver: prepared.solverVersion },
+        };
+      }
       case 'lineage': {
         const artifacts = ctx.artifacts || [];
         if (!artifacts.length) return null;
@@ -443,6 +533,103 @@ export function runAnalystTool(tool: AnalystToolId, ctx: CopilotContext): Copilo
     // أدوات المساعد لا تُسقط المحادثة أبدًا: فشل أداة = غياب دليل فقط.
     return null;
   }
+}
+
+export interface OptimizationInput {
+  /** صفوف المجموعة النشطة (مقنّعة إن كان فيها بيانات شخصية). */
+  rows: Array<Record<string, unknown>>;
+  message?: string;
+  datasetName?: string;
+  datasetRowCount?: number;
+  /** نموذج جاهز من صفحة القرارات — يُقدَّم على القالب. */
+  model?: DecisionModel;
+  template?: DecisionTemplateId;
+  roles?: TemplateRoles;
+  timeLimitSec?: number;
+}
+
+/**
+ * بناء النموذج وحلّه بمحلّل القرارات نفسه (HiGHS عبر العمال) ثم تقييمه.
+ *
+ * لماذا هنا: أداة المساعد تحتاج نتيجة حقيقية، ودالة الحلّ غير متزامنة. تُستدعى
+ * مرة واحدة في الخادم حين يكشف السؤال نيّة قرار، ونتيجتها تُحقن في السياق.
+ * تعود `null` حين لا تصلح البيانات لبناء نموذج — الصمت أصدق من رقم مُخترع.
+ */
+export async function prepareOptimization(input: OptimizationInput): Promise<DecisionOptimization | null> {
+  if (!input.rows?.length) return null;
+  const [{ inferColumns }, { previewTemplate }, { compileModel, validateDecisionModel }, { solveCompiled }, { evaluateDecision, findConflict }] =
+    await Promise.all([
+      import('./sources'),
+      import('../decisions/templates'),
+      import('../decisions/model'),
+      import('../decisions/solver'),
+      import('../decisions/compare'),
+    ]);
+
+  const source: DatasetSource = {
+    id: 'copilot',
+    name: input.datasetName || 'المجموعة النشطة',
+    rows: input.rows,
+    columns: inferColumns(input.rows),
+    rowCount: Math.max(input.datasetRowCount || input.rows.length, input.rows.length),
+    truncated: (input.datasetRowCount || 0) > input.rows.length,
+    updatedAt: null,
+  };
+
+  let model: DecisionModel | null = input.model ? validateDecisionModel(input.model) : null;
+  let template: DecisionTemplateId | 'custom' = model ? 'custom' : 'production-mix';
+  let assumptions: string[] = [];
+  if (!model) {
+    /** عمود ربح/تكلفة/سعر للوحدة — أساس دالة الهدف. */
+    const PROFIT = /(ربح|profit|margin|هامش|إيراد|revenue|سعر|price|تكلفة|cost|مبلغ|amount|قيمة|value|total|إجمالي)/i;
+    /** عمود سعة/مخزون/وقت — أساس القيود. بدونه لا يوجد قرار، بل ترتيب أمنيات. */
+    const CAPACITY = /(سعة|capacity|مخزون|stock|متاح|available|حدّ|حد |limit|ساعات|hours|وقت|time|مساحة|space)/i;
+    const numericNames = source.columns.filter((c) => c.type === 'number').map((c) => c.name);
+    const labelNames = source.columns.filter((c) => c.type !== 'number' && c.type !== 'date').map((c) => c.name);
+    const objectiveColumn = input.roles?.objectiveColumn || numericNames.find((name) => PROFIT.test(name));
+    const capacityColumn = input.roles?.capacityColumn || numericNames.find((name) => CAPACITY.test(name));
+    const labelColumn = input.roles?.labelColumn || labelNames[0];
+    // بيانات المعاملات (سعر/كمية/مبلغ) لا تحمل سعة ولا كلفة: أي نموذج منها سيكون
+    // «تعظيم السعر» — رقم يبدو قرارًا وهو ليس كذلك. الصمت هنا أصدق.
+    if (!objectiveColumn || !capacityColumn || !labelColumn) return null;
+
+    const roles: TemplateRoles = { ...(input.roles || {}), labelColumn, objectiveColumn, capacityColumn };
+    const preferred = input.template || (/(توزيع|شحن|نقل|distribut|shipping|transport)/i.test(input.message || '') ? 'transport' : 'production-mix');
+    // نجرّب القالب الأنسب ثم البدائل: بيانات لا تُلائم النقل قد تُلائم مزيج الإنتاج.
+    for (const candidate of [preferred, 'production-mix', 'blend', 'assignment'] as DecisionTemplateId[]) {
+      try {
+        const preview = previewTemplate(source, candidate, roles);
+        model = preview.model;
+        template = candidate;
+        assumptions = preview.warnings.slice(0, 4);
+        break;
+      } catch {
+        // القالب التالي
+      }
+    }
+  }
+  if (!model) return null;
+
+  const timeLimitSec = Math.min(input.timeLimitSec ?? 10, 10);
+  const result = await solveCompiled(compileModel(model), { timeLimitSec });
+  const summary = evaluateDecision(model, result);
+  if (result.status === 'infeasible') {
+    // تسمية المتطلب المسؤول بدل «لا حلّ» المجرّدة.
+    summary.conflict = await findConflict(model, (next) =>
+      solveCompiled(compileModel(next), { timeLimitSec: 4 })
+    );
+  }
+
+  return {
+    summary,
+    template,
+    datasetName: source.name,
+    rowsUsed: source.rows.length,
+    via: result.via,
+    solverVersion: result.solverVersion,
+    solverMs: result.ms,
+    assumptions,
+  };
 }
 
 export function runAnalystTools(tools: AnalystToolId[], ctx: CopilotContext): CopilotEvidence[] {
@@ -662,7 +849,8 @@ ${list}
 \`\`\`
 وسأتولّى تنفيذها وإعادة النتيجة إليك، ثم يمكنك طلب أداة أخرى إن بقيت حاجة — بحدّ أقصى دورتين. لا تكرّر طلب أداة حصلت على نتيجتها.
 9) اربط الإجابة بذاكرة التحليلات حين تظهر، ولا تُقدّم قديمًا كأنه جديد.
-10) اجعل الخلاصة أولًا، ثم الأدلة، ثم الخطوة التالية.`;
+10) اجعل الخلاصة أولًا، ثم الأدلة، ثم الخطوة التالية.
+11) في أسئلة الإنتاج/التوزيع/المزيج اعتمد أداة optimize: اذكر الحالة (optimal/infeasible)، وقيمة الهدف، والفجوة، وقيمة الظل كما وردت في الأدلة حرفيًّا. لا تُخرج كمية أو ربحًا أو سعة غير موجودة فيها؛ وإن غابت الأداة فقل أيّ أعمدة تنقص (تكلفة/ربح للوحدة، سعة، طلب).`;
   if (language === 'ar') return ar;
   return `You are an expert data analyst answering from real engines, not guesses.
 Available analyst tools: ${ANALYST_TOOL_IDS.join(', ')}.
@@ -692,6 +880,7 @@ export function evidenceSuggestions(evidence: CopilotEvidence[], language: 'ar' 
   if (byTool.has('experiment')) suggestions.push(language === 'ar' ? 'كم زائرًا إضافيًا لنتيجة حاسمة؟' : 'How many more visitors for a decisive result?');
   if (byTool.has('memory')) suggestions.push(language === 'ar' ? 'قارن الحالي بنتيجة المرة الماضية' : 'Compare with the previous result');
   if (byTool.has('chart-critic')) suggestions.push(language === 'ar' ? 'أعد رسمه بالتمثيل المقترح' : 'Redraw using the suggested encoding');
+  if (byTool.has('optimize')) suggestions.push(language === 'ar' ? 'ارفع سعة المتطلب الملزِم وحدة وقارن أثرها' : 'Relax the binding constraint by one unit and compare');
   if (!suggestions.length) {
     suggestions.push(
       language === 'ar' ? 'افحص جودة البيانات النشطة' : 'Audit the active dataset quality',
