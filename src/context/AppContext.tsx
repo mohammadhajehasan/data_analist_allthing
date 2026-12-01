@@ -1903,6 +1903,50 @@ const refreshOllamaModels = async (): Promise<string[]> => {
 
   const toast = toastCallable;
 
+  // --------------------------------------------------------------------
+  // محرك محلي جاهز بينما المزوّد النشط سحابي بلا مفتاح → ابدأ بالمحرك المحلي.
+  // السبب الحقيقي لحجب التوليد سابقاً: الإعداد الافتراضي كان Gemini بلا مفتاح
+  // رغم وجود Ollama مثبّت، فيمنع الحرس كل طلب. يحدث التبديل مرة واحدة لكل جلسة،
+  // ولا يمسّ اختيار المستخدم اليدوي اللاحق (يمكنه العودة لأي مزوّد من المنتقي).
+  // --------------------------------------------------------------------
+  const autoLocalFallbackRef = useRef(false);
+  useEffect(() => {
+    if (autoLocalFallbackRef.current) return;
+    if (!authUser) return;
+    if (installedOllamaModels.length === 0) return;
+    if (aiSettings.activeProvider === 'ollama') {
+      autoLocalFallbackRef.current = true;
+      return;
+    }
+
+    const activeConfig = aiSettings.providers[aiSettings.activeProvider];
+    const key = (activeConfig?.apiKey || '').trim();
+    const keyIsPlaceholder = /demo|xxxx|your[_-]?api|my[_-]?gemini|placeholder/i.test(key);
+    if (key && !keyIsPlaceholder) {
+      autoLocalFallbackRef.current = true;
+      return;
+    }
+
+    let cancelled = false;
+    import('../utils/aiAccessGuard').then(({ fetchServerAiProviders }) => fetchServerAiProviders()).then(serverProviders => {
+      if (cancelled || autoLocalFallbackRef.current) return;
+      if (serverProviders.includes(aiSettings.activeProvider)) {
+        autoLocalFallbackRef.current = true;
+        return;
+      }
+      // تفضيل نموذج متخصص في SQL عند توفّره — جودة أعلى في توليد الاستعلامات
+      const localModel = installedOllamaModels.find(id => /coder|sql/i.test(id)) || installedOllamaModels[0];
+      autoLocalFallbackRef.current = true;
+      setAiSettings(prev => ({ ...prev, activeProvider: 'ollama', activeModel: localModel }));
+      toast.info(
+        'تم تفعيل المحرك المحلي (Ollama)',
+        `لا يوجد مفتاح سحابي صالح، لذا بدأ المختبر بالنموذج المحلي «${localModel}». يمكنك تغيير المزوّد من منتقي النماذج في أي وقت.`
+      );
+    }).catch(() => { /* فشل الفحص — يبقى الإعداد كما هو */ });
+
+    return () => { cancelled = true; };
+  }, [authUser?.id, installedOllamaModels, aiSettings.activeProvider, aiSettings.activeModel, setAiSettings, toast]);
+
   // Onboarding Tour State
   const [isTourOpen, setIsTourOpen] = useState<boolean>(() => {
     try {

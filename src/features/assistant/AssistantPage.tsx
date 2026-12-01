@@ -5,6 +5,7 @@ import { checkAiAccess, aiAccessBlockMessage, fetchServerAiProviders, aiAuthHead
 import { ChatMessage, DataStory } from '../../types';
 import { ExecutionDebugger } from '../../components/assistant/ExecutionDebugger';
 import { AIModelSelector } from '../../components/ai/AIModelSelector';
+import { useVoiceInput, VoiceMicButton } from '../../components/common/VoiceInput';
 import ActiveAiBadge from '../../components/ai/ActiveAiBadge';
 import {
   Bot,
@@ -39,6 +40,8 @@ export const AssistantPage: React.FC = () => {
   } = useApp();
 
   const [inputPrompt, setInputPrompt] = useState('');
+  // نفس الإدخال الصوتي الموحّد لحقل سؤال المساعد الذكي
+  const voice = useVoiceInput(inputPrompt, setInputPrompt);
   const [isThinking, setIsThinking] = useState(false);
   const [lastError, setLastError] = useState<string | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
@@ -489,6 +492,14 @@ export const AssistantPage: React.FC = () => {
             placeholder={t.assistant.inputPlaceholder}
             className="carbon-input flex-1 text-xs font-sans"
             onKeyDown={e => e.key === 'Enter' && handleSendMessage()}
+            id="assistant-page-input"
+          />
+          <VoiceMicButton
+            voice={voice}
+            isAr={language === 'ar'}
+            iconOnly
+            id="assistant-page-voice-btn"
+            className="rounded-lg"
           />
           <button
             onClick={() => handleSendMessage()}

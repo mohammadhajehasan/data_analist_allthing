@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import { getStoredToken } from '../auth/LoginPage';
 import { useApp } from '../../context/AppContext';
+import { useVoiceInput, VoiceMicButton } from '../../components/common/VoiceInput';
 
 // ---------------------------------------------------------------------------
 // طبقة الاتصال — كل المسارات محميّة بالجلسة (Authorization: Bearer)
@@ -123,6 +124,8 @@ const MetricsPanel: React.FC = () => {
   const [busy, setBusy] = useState(false);
   const [form, setForm] = useState({ name: '', formula: '', grain: 'order', aliases: '', caveats: '', currency: '' });
   const [question, setQuestion] = useState('كم إيراد هذا الشهر؟');
+  const voice = useVoiceInput(question, setQuestion);
+  const isAr = useApp().language === 'ar';
   const [resolution, setResolution] = useState<any>(null);
 
   const load = async () => {
@@ -179,7 +182,8 @@ const MetricsPanel: React.FC = () => {
 
       <Card icon={Search} title="حسم سؤال حرّ إلى مقياس" hint="إن وُجد أكثر من مقياس بنفس الاسم، يسأل بدل أن يخمّن — وهذا أهم فرق بين مساعد خبير ومولّد SQL.">
         <div className="flex gap-2">
-          <input className={inputClass} value={question} onChange={(e) => setQuestion(e.target.value)} />
+          <input className={inputClass} value={question} onChange={(e) => setQuestion(e.target.value)} id="analyst-resolve-question" />
+          <VoiceMicButton voice={voice} isAr={isAr} iconOnly size="sm" id="analyst-resolve-voice-btn" className="rounded-lg" />
           <Btn onClick={resolve}>حلّل</Btn>
         </div>
         {resolution && (
@@ -562,11 +566,16 @@ const ExperimentPanel: React.FC = () => {
 // ---------------------------------------------------------------------------
 const ClarifyPanel: React.FC = () => {
   const [question, setQuestion] = useState('ما أداء المبيعات خلال الشهر الماضي مقارنة بالسابق؟');
+  const voice = useVoiceInput(question, setQuestion);
+  const isAr = useApp().language === 'ar';
   const [plan, setPlan] = useState<any>(null);
   const [error, setError] = useState<string | null>(null);
   return (
     <Card icon={HelpCircle} title="كشف الغموض قبل الإجابة" hint="سؤال واحد بخيارات، والباقي يُعلَن كافتراضات — لا افتراض صامت يقلب الرقم.">
-      <input className={inputClass} value={question} onChange={(e) => setQuestion(e.target.value)} />
+      <div className="flex gap-2">
+        <input className={inputClass} value={question} onChange={(e) => setQuestion(e.target.value)} id="analyst-clarify-question" />
+        <VoiceMicButton voice={voice} isAr={isAr} iconOnly size="sm" id="analyst-clarify-voice-btn" className="rounded-lg" />
+      </div>
       <Btn onClick={async () => {
         try { setPlan(await api<any>('/api/analyst/clarify', { question })); setError(null); }
         catch (e) { setError((e as Error).message); }

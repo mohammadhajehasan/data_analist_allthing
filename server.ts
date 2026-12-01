@@ -407,6 +407,15 @@ function ollamaCandidateEndpoints(endpointUrl?: string): string[] {
   return candidates;
 }
 
+/** فحص خفيف ومُخزّن لمحرك Ollama المحلي — يُستخدم في /api/health فقط. */
+let localOllamaProbe: { at: number; reachable: boolean; models: string[] } | null = null;
+async function probeLocalOllamaForHealth(): Promise<{ reachable: boolean; models: string[] }> {
+  if (localOllamaProbe && Date.now() - localOllamaProbe.at < 15_000) return localOllamaProbe;
+  const reachable = await resolveReachableOllamaEndpoint(undefined, 800).catch(() => null);
+  localOllamaProbe = { at: Date.now(), reachable: Boolean(reachable), models: reachable?.models || [] };
+  return localOllamaProbe;
+}
+
 /** Ping a list of Ollama endpoints (in order) resolving to the first that answers /api/tags. */
 async function resolveReachableOllamaEndpoint(endpointUrl?: string, timeoutMs = 3500): Promise<{ endpoint: string; models: string[] } | null> {
   for (const endpoint of ollamaCandidateEndpoints(endpointUrl)) {
@@ -747,6 +756,9 @@ app.get('/api/health', async (_req, res) => {
     envKeyIsReal(process.env.QWEN_API_KEY) ? 'qwen' : '',
     (envKeyIsReal(process.env.CUSTOM_OPENAI_API_KEY) && process.env.CUSTOM_OPENAI_ENDPOINT) ? 'custom_openai' : '',
   ].filter(Boolean);
+  // المحرك المحلي: إن لم توجد مفاتيح سحابية، فحالة Ollama هي ما يحدّد هل التوليد متاح أصلاً.
+  // يُفحص بكاش 15 ثانية حتى لا تُثقل نقاط الصحة المتكرّرة.
+  const localAi = aiProvidersEnabled.length === 0 ? await probeLocalOllamaForHealth() : null;
   // فحص حيّ للقاعدة: الحالة المخزّنة وحدها لا تعكس انقطاعاً جديداً.
   let dbPing = getDbHealth();
   if (dbPing.configured) {
@@ -772,9 +784,16 @@ app.get('/api/health', async (_req, res) => {
     db: dbPing,
     aiEnabled: Boolean(envKey) && !keyIsPlaceholder,
     aiProvidersEnabled,
+    // aiEnabled يخص المفاتيح السحابية فقط؛ وهذا الحقل يقول هل يوجد محرك محلي جاهز فعلاً
+    localAi: {
+      ollama: Boolean(localAi?.reachable),
+      models: localAi?.models?.slice(0, 20) || [],
+    },
     aiKeyWarning: keyIsPlaceholder
       ? 'GEMINI_API_KEY في .env هو مفتاح تجريبي وهمي (placeholder). استبدله بمفتاح حقيقي من https://aistudio.google.com/apikey'
-      : (!envKey ? 'GEMINI_API_KEY غير مضبوط في .env' : undefined),
+      : localAi?.reachable
+        ? `لا مفاتيح سحابية مضبوطة — التوليد يعمل محلياً عبر Ollama (${localAi.models.length} نموذج مثبّت).`
+        : (!envKey ? 'GEMINI_API_KEY غير مضبوط في .env ولا يوجد محرك Ollama محلي يعمل.' : undefined),
     respanGateway: getGatewayStatus(),
     timestamp: new Date().toISOString(),
   });

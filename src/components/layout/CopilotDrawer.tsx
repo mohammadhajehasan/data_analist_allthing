@@ -6,6 +6,7 @@ import { checkAiAccess, aiAccessBlockMessage, fetchServerAiProviders, aiAuthHead
 import { ChatMessage, DataStory } from '../../types';
 import { Bot, User, X, Sparkles, Send, Terminal, ChevronRight, LayoutDashboard, BrainCircuit } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
+import { useVoiceInput, VoiceMicButton } from '../common/VoiceInput';
 
 export const CopilotDrawer: React.FC = () => {
   const {
@@ -33,6 +34,8 @@ export const CopilotDrawer: React.FC = () => {
   const messagesEndRef = useRef<HTMLDivElement>(null);
 
   const isAr = language === 'ar';
+  // نفس الإدخال الصوتي الموحّد: اسأل المساعد بصوتك بدل الكتابة
+  const voice = useVoiceInput(inputPrompt, setInputPrompt);
 
   // أنشئ جلسة تلقائياً عند فتح الكوبايلوت إن لم توجد جلسات
   useEffect(() => {
@@ -341,6 +344,15 @@ export const CopilotDrawer: React.FC = () => {
                 onKeyDown={e => e.key === 'Enter' && handleSendMessage()}
                 placeholder={isAr ? 'اسأل الوكيل عن الشاشة الحالية...' : 'Ask agent about the current view...'}
                 className="flex-1 bg-[var(--cds-layer-01)] border border-[var(--cds-border-subtle)] rounded-lg px-3 py-2 text-xs text-[var(--cds-text-01)] focus:outline-none focus:border-[var(--cds-interactive-01)]"
+                id="copilot-drawer-input"
+              />
+              <VoiceMicButton
+                voice={voice}
+                isAr={isAr}
+                iconOnly
+                size="sm"
+                id="copilot-drawer-voice-btn"
+                className="rounded-lg"
               />
               <button
                 onClick={() => handleSendMessage()}

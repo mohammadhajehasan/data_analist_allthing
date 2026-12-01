@@ -2,12 +2,15 @@ import React, { useState } from 'react';
 import { useApp } from '../../context/AppContext';
 import { WidgetConfig, WidgetType, AggregationFunction } from '../../types';
 import { Sparkles, Brain, AlertCircle, Plus, Layout, RefreshCw, Send, HelpCircle, CheckCircle2 } from 'lucide-react';
+import { useVoiceInput, VoiceMicButton } from '../../components/common/VoiceInput';
 
 export const AiAgentPanel: React.FC = () => {
   const { activeDashboard, activeDataset, addWidgetToDashboard, toast, language } = useApp();
   const isAr = language === 'ar';
 
   const [prompt, setPrompt] = useState('');
+  // نفس الإدخال الصوتي الموحّد لحقل طلب التوليد الذكي
+  const voice = useVoiceInput(prompt, setPrompt);
   const [isGenerating, setIsGenerating] = useState(false);
   const [isScanning, setIsScanning] = useState(false);
   const [detectedAnomalies, setDetectedAnomalies] = useState<any[]>([]);
@@ -226,27 +229,30 @@ export const AiAgentPanel: React.FC = () => {
             <span className="text-[10px] font-mono text-[var(--cds-text-03)]">
               {isAr ? 'مستند النشاط:' : 'Target schema:'} <strong className="text-[#33b1ff]">{activeDataset?.name || 'No dataset'}</strong>
             </span>
-            <button
-              onClick={() => handleGenerateWidget()}
-              disabled={isGenerating || !prompt.trim()}
-              className={`flex items-center gap-2 px-4 py-2 text-xs font-mono font-bold uppercase transition-all ${
-                prompt.trim()
-                  ? 'bg-[#8a3ffc] hover:bg-[#6929c4] text-white'
-                  : 'bg-[var(--cds-layer-03)] text-[var(--cds-text-03)] cursor-not-allowed'
-              }`}
-            >
-              {isGenerating ? (
-                <>
-                  <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                  <span>{isAr ? 'جاري التحليل والبناء...' : 'Building widget...'}</span>
-                </>
-              ) : (
-                <>
-                  <Send className="w-3.5 h-3.5" />
-                  <span>{isAr ? 'توليد وتصميم' : 'Generate'}</span>
-                </>
-              )}
-            </button>
+            <div className="flex items-center gap-2">
+              <VoiceMicButton voice={voice} isAr={isAr} id="ai-agent-voice-btn" className="h-8" />
+              <button
+                onClick={() => handleGenerateWidget()}
+                disabled={isGenerating || !prompt.trim()}
+                className={`flex items-center gap-2 px-4 py-2 text-xs font-mono font-bold uppercase transition-all ${
+                  prompt.trim()
+                    ? 'bg-[#8a3ffc] hover:bg-[#6929c4] text-white'
+                    : 'bg-[var(--cds-layer-03)] text-[var(--cds-text-03)] cursor-not-allowed'
+                }`}
+              >
+                {isGenerating ? (
+                  <>
+                    <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                    <span>{isAr ? 'جاري التحليل والبناء...' : 'Building widget...'}</span>
+                  </>
+                ) : (
+                  <>
+                    <Send className="w-3.5 h-3.5" />
+                    <span>{isAr ? 'توليد وتصميم' : 'Generate'}</span>
+                  </>
+                )}
+              </button>
+            </div>
           </div>
         </div>
 

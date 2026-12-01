@@ -5,6 +5,7 @@ import { executeAnalyticalQuery } from '../../utils/analyticsEngine';
 import { audio } from '../../utils/audioEngine';
 import { QueryResult } from '../../types';
 import { X, CornerDownLeft, Loader2, Moon } from 'lucide-react';
+import { useVoiceInput, VoiceMicButton } from './VoiceInput';
 
 /**
  * Zen Focus Mode
@@ -59,6 +60,8 @@ export const ZenFocusMode: React.FC<ZenFocusModeProps> = ({ isOpen, onClose }) =
   const { language, activeDataset } = useApp();
   const isAr = language === 'ar';
   const [prompt, setPrompt] = useState('');
+  // الإدخال الصوتي الموحّد لسؤال نمط الزن
+  const voice = useVoiceInput(prompt, setPrompt);
   const [isThinking, setIsThinking] = useState(false);
   const [result, setResult] = useState<QueryResult | null>(null);
   const [usedIntent, setUsedIntent] = useState<string>('');
@@ -219,7 +222,9 @@ export const ZenFocusMode: React.FC<ZenFocusModeProps> = ({ isOpen, onClose }) =
                 : 'Ask your data anything… (e.g. total revenue by category, top 5)'
             }
             className="flex-1 bg-transparent text-white/95 text-lg sm:text-xl font-light outline-none placeholder:text-white/30 tracking-wide"
+            id="zen-question-input"
           />
+          <VoiceMicButton voice={voice} isAr={isAr} iconOnly theme="dark" id="zen-voice-btn" className="rounded-full" />
           {isThinking ? (
             <Loader2 className="w-5 h-5 text-[#4589ff] animate-spin shrink-0" />
           ) : (

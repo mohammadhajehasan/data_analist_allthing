@@ -52,6 +52,7 @@ import {
   Download,
 } from 'lucide-react';
 import { useActiveDatasetRows } from '../../hooks/useActiveDatasetRows';
+import { useVoiceInput, VoiceMicButton, VoiceListeningHint } from '../../components/common/VoiceInput';
 
 export const NL2SQLPage: React.FC = () => {
   const { activeDataset, user, workspace, addAuditLog, toast, language, t, activeAIModelDef, aiSettings, setActiveTab } = useApp();
@@ -70,6 +71,9 @@ export const NL2SQLPage: React.FC = () => {
   const [sqlCode, setSqlCode] = useState(
     `SELECT category, SUM(revenue) AS total_revenue, AVG(profit) AS avg_profit, COUNT(*) AS order_count\nFROM ${activeDataset?.name?.replace(/\s+/g, '_')?.toLowerCase() || 'dataset'}\nGROUP BY category\nORDER BY total_revenue DESC\nLIMIT 20;`
   );
+
+  // الإدخال الصوتي للسؤال التحليلي عبر المكوّن الموحّد (نفس سلوك كل الحقول)
+  const voice = useVoiceInput(question, setQuestion);
 
   const [isGenerating, setIsGenerating] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -518,7 +522,10 @@ addAuditLog({
             placeholder={t.nl2sql.promptPlaceholder}
             className="carbon-input flex-1 text-xs"
             onKeyDown={e => e.key === 'Enter' && handleGenerateSql()}
+            id="nl2sql-question-input"
           />
+          {/* الإدخال الصوتي: يحوّل الكلام إلى نص داخل حقل السؤال التحليلي */}
+          <VoiceMicButton voice={voice} isAr={isAr} id="nl2sql-voice-input-btn" />
           <button
             onClick={handleGenerateSql}
             disabled={isGenerating}
@@ -528,6 +535,9 @@ addAuditLog({
             <span>{isGenerating ? t.common.loading : t.nl2sql.generateBtn}</span>
           </button>
         </div>
+
+        {/* حالة الاستماع والنص المؤقت أثناء التحدث */}
+        <VoiceListeningHint voice={voice} isAr={isAr} />
 
         {generatedExplanation && (
           <div className="pt-2 border-t border-[var(--cds-border-subtle)] flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs font-mono">

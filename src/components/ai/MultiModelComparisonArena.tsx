@@ -46,6 +46,7 @@ import {
   PolarRadiusAxis,
 } from 'recharts';
 import { useApp } from '../../context/AppContext';
+import { useVoiceInput, VoiceMicButton, VoiceListeningHint } from '../common/VoiceInput';
 import { checkAiAccess, aiAccessBlockMessage, fetchServerAiProviders, aiAuthHeaders } from '../../utils/aiAccessGuard';
 import {
   AIModelDefinition,
@@ -74,6 +75,8 @@ export const MultiModelComparisonArena: React.FC<MultiModelComparisonArenaProps>
 
   const isAr = language === 'ar';
   const [question, setQuestion] = useState(initialQuestion || (isAr ? 'احسب إجمالي المبيعات ومتوسط الإيراد مصنفة حسب الفئة والمنطقة لأعلى 10 سجلات' : 'Calculate total revenue and average sales grouped by category and region top 10'));
+  // نفس الإدخال الصوتي المستخدم في مختبر NL2SQL — السؤال تحت الاختبار يُكتب أو يُقال
+  const voice = useVoiceInput(question, setQuestion);
   const [selectedModelIds, setSelectedModelIds] = useState<string[]>([
     'gemini-3.8-flash',
     'ollama/qwen2.5-coder:7b',
@@ -508,7 +511,10 @@ export const MultiModelComparisonArena: React.FC<MultiModelComparisonArenaProps>
             onChange={(e) => setQuestion(e.target.value)}
             placeholder={isAr ? 'اكتب سؤالك باللغة الطبيعية...' : 'Type natural language analytical query...'}
             className="flex-1 px-4 py-2.5 text-xs bg-[var(--cds-layer-02)] text-[var(--cds-text-01)] border border-[var(--cds-border-strong)] focus:border-[var(--cds-interactive-01)] focus:outline-hidden"
+            id="arena-question-input"
           />
+
+          <VoiceMicButton voice={voice} isAr={isAr} id="arena-voice-input-btn" className="px-4 py-2.5" />
 
           <button
             onClick={handleRunComparison}
@@ -525,6 +531,8 @@ export const MultiModelComparisonArena: React.FC<MultiModelComparisonArenaProps>
               : (isAr ? 'بدء المقارنة والتسابق' : 'Run Benchmark Battle')}
           </button>
         </div>
+
+        <VoiceListeningHint voice={voice} isAr={isAr} />
 
         {/* Quick Sample Presets */}
         <div className="flex items-center gap-2 pt-1 text-xs text-[var(--cds-text-03)] overflow-x-auto">

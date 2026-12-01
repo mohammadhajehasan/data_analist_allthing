@@ -104,11 +104,11 @@ export function aiAccessBlockMessage(
   return isAr
     ? {
         title: 'مفتاح الذكاء الاصطناعي مطلوب',
-        description: `أدخل مفتاح API الخاص بمزوّد ${providerName} من صفحة النماذج واضغط "حفظ واختبار" — المفتاح يُحفظ في متصفحك فقط.`,
+        description: `أدخل مفتاح API الخاص بمزوّد ${providerName} من صفحة النماذج واضغط "حفظ واختبار" — المفتاح يُحفظ في متصفحك فقط. أو بدّل إلى محرك Ollama المحلي من منتقي النماذج ليعمل التوليد بلا أي مفتاح.`,
       }
     : {
         title: 'AI API Key Required',
-        description: `Add your ${providerName} API key on the Model Config page and press "Save & Test" — the key stays in your browser only.`,
+        description: `Add your ${providerName} API key on the Model Config page and press "Save & Test" — the key stays in your browser only. Or switch to the local Ollama engine from the model selector to generate with no key at all.`,
       };
 }
 
