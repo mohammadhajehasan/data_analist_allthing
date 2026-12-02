@@ -92,8 +92,15 @@ function toWebSearchError(err: unknown): WebSearchError {
     ? (err as { statusCode: number }).statusCode
     : 0;
   const message = err instanceof Error ? err.message : String(err);
-  if (status === 401 || status === 403) {
+  if (status === 401) {
     return new WebSearchError('Exa rejected the API key — check EXA_API_KEY.', 502);
+  }
+  if (status === 403) {
+    const detail = message.replace(/\s+/g, ' ').slice(0, 200);
+    return new WebSearchError(
+      `Exa refused the request (HTTP 403). Check that EXA_API_KEY has API access, and that this network may reach api.exa.ai: ${detail}`,
+      502,
+    );
   }
   if (status === 429) {
     return new WebSearchError('Exa rate limit reached — try again shortly.', 429);

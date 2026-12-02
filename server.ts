@@ -120,10 +120,12 @@ app.use(helmet({
     directives: {
       defaultSrc: ["'self'"],
       scriptSrc:  ["'self'", "'unsafe-inline'"],
-      styleSrc:   ["'self'", "'unsafe-inline'"],
+      // خطوط الواجهة تُحمّل من Google Fonts — بدونها ينهار المظهر إلى خط النظام.
+      styleSrc:   ["'self'", "'unsafe-inline'", 'https://fonts.googleapis.com'],
       imgSrc:     ["'self'", 'data:', 'https:'],
-      connectSrc: ["'self'", 'https://*.openrouter.ai', 'https://*.googleapis.com'],
-      fontSrc:    ["'self'"],
+      // Ollama المحلي هو مزوّد AI الافتراضي في هذه المنصة — لا نحجبه.
+      connectSrc: ["'self'", 'http://localhost:11434', 'http://127.0.0.1:11434', 'https://*.openrouter.ai', 'https://*.googleapis.com'],
+      fontSrc:    ["'self'", 'data:', 'https://fonts.gstatic.com'],
       objectSrc:  ["'none'"],
       mediaSrc:   ["'self'"],
       frameSrc:   ["'none'"],
@@ -448,6 +450,8 @@ async function callUniversalAI(params: {
   jsonMode?: boolean;
   disableFallback?: boolean;
   maxTokens?: number;
+  /** Per-call deadline. Long structured generations (reports) need more than the SQL default. */
+  timeoutMs?: number;
 }): Promise<{ text: string; modelUsed: string; durationMs: number; isLocal: boolean }> {
   const startTime = Date.now();
   const provider = (params.provider || 'gemini').toLowerCase();
@@ -501,7 +505,13 @@ async function callUniversalAI(params: {
       if (reachable) endpoint = reachable.endpoint;
     } catch { /* keep default endpoint */ }
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 120000);
+    const ollamaTimeoutMs = params.timeoutMs && params.timeoutMs > 0 ? params.timeoutMs : 120000;
+    const timeoutId = setTimeout(() => controller.abort(), ollamaTimeoutMs);
+    // A structured report is ~3k tokens of prose: without an explicit output
+    // budget and a matching context window the model either truncates the JSON
+    // or spends minutes generating until the deadline aborts the request.
+    const outputBudget = Math.max(256, Math.min(params.maxTokens || 2048, 4096));
+    const contextWindow = Math.min(8192, 3072 + outputBudget);
 
     try {
       const res = await fetch(`${endpoint}/api/chat`, {
@@ -522,7 +532,7 @@ async function callUniversalAI(params: {
           format: params.jsonMode ? 'json' : undefined,
           // num_ctx: 3072 keeps 3B-class local models fully in GPU on 4GB cards;
           // the default 4096 spills them into hybrid CPU mode (~60x slower).
-          options: { temperature: 0.1, num_ctx: 3072, num_gpu: 99 },
+          options: { temperature: 0.1, num_ctx: contextWindow, num_gpu: 99, num_predict: outputBudget },
         }),
       });
       clearTimeout(timeoutId);
@@ -547,7 +557,11 @@ async function callUniversalAI(params: {
       if (params.disableFallback) {
         const isAbort = err.name === 'AbortError' || /abort/i.test(err.message || '');
         if (isAbort) {
-          throw new Error(`Ollama request timed out after 120s. The local model may still be loading into VRAM (cold start) or another model is occupying the GPU. Try again in a few seconds.`);
+          throw new Error(
+            `Ollama request timed out after ${Math.round(ollamaTimeoutMs / 1000)}s. ` +
+            'The local model may still be loading into VRAM (cold start), the requested output may be too long for it, or another model is occupying the GPU. ' +
+            'Try again, pick a smaller local model, or raise the timeout.',
+          );
         }
         throw new Error(`Ollama connection failed: ${err.message}`);
       }
@@ -1781,8 +1795,10 @@ app.post('/api/ai/fetch-models', async (req, res) => {
     apiKey = envKeys[provider];
   }
 
-  // FreeLLMAPI بوابة ذاتية-الاستضافة: بعض إعداداتها المحلية لا تطلب unified key
-  if (!provider || (!apiKey && provider !== 'freellmapi')) {
+  // مزوّدات محلية بلا مفتاح: Ollama/LM Studio وFreeLLMAPI.
+  // حجبها بـ400 كان يمنع اكتشاف النماذج المحلية أصلاً.
+  const KEYLESS_PROVIDERS = new Set(['freellmapi', 'ollama', 'lmstudio', 'local', 'vllm']);
+  if (!provider || (!apiKey && !KEYLESS_PROVIDERS.has(String(provider)))) {
     return res.status(400).json({ error: 'Provider and API key are required (no stored key found in browser or .env)' });
   }
 
@@ -1821,7 +1837,9 @@ app.post('/api/ai/fetch-models', async (req, res) => {
         break;
       }
 
-      case 'ollama': {
+      case 'ollama':
+      case 'lmstudio':
+      case 'local': {
         const targetHost = (endpointUrl || 'http://localhost:11434').replace(/\/+$/, '');
         const url = `${targetHost}/api/tags`;
         const controller = new AbortController();
@@ -1958,7 +1976,8 @@ app.post('/api/ai/fetch-models', async (req, res) => {
     res.json({ models });
   } catch (err: any) {
     console.error('Model fetch error:', err);
-    res.status(500).json({ error: err.message || 'Failed to fetch models' });
+    // 502 = تعذّر الوصول إلى مزوّد النماذج، وليس خللاً في طلب المستخدم.
+    res.status(502).json({ error: err.message || 'Failed to fetch models' });
   }
 });
 
@@ -3210,7 +3229,8 @@ ${formatEvidenceForPrompt(proactiveEvidence)}`;
     console.error('AI Assistant execution failed:', err?.message || err);
     const msg = err?.message || 'AI Assistant execution failed';
     // كلا الصيغتين حتى تقرأ الواجهة السبب الحقيقي (تستخدم errJson?.message أو errJson?.error)
-    return res.status(500).json({
+    // 503 = عطل في مزوّد خارجي (اتصال/نموذج غير متاح)، وليس خطأً في طلب المستخدم.
+    return res.status(503).json({
       error: {
         code: -32603,
         message: msg,
@@ -3233,6 +3253,40 @@ ${formatEvidenceForPrompt(proactiveEvidence)}`;
     });
   }
 });
+
+/**
+ * Parse model JSON even when a local model truncates the tail mid-object.
+ * Returns null instead of throwing, so the route can explain what happened.
+ */
+function parseModelJsonLoose(raw: string): any | null {
+  const text = String(raw || '').trim();
+  if (!text) return null;
+  const firstBrace = text.indexOf('{');
+  const lastBrace = text.lastIndexOf('}');
+  const candidate = firstBrace >= 0
+    ? text.slice(firstBrace, lastBrace > firstBrace ? lastBrace + 1 : undefined)
+    : text;
+  try { return JSON.parse(candidate); } catch { /* repair below */ }
+
+  let repaired = candidate.replace(/,\s*$/, '');
+  let inString = false;
+  let escaped = false;
+  const stack: string[] = [];
+  for (const char of repaired) {
+    if (escaped) { escaped = false; continue; }
+    if (char === '\\') { escaped = true; continue; }
+    if (char === '"') { inString = !inString; continue; }
+    if (inString) continue;
+    if (char === '{' || char === '[') stack.push(char);
+    else if (char === '}' || char === ']') stack.pop();
+  }
+  if (inString) repaired += '"';
+  repaired = repaired.replace(/,\s*$/, '');
+  while (stack.length > 0) {
+    repaired += stack.pop() === '{' ? '}' : ']';
+  }
+  try { return JSON.parse(repaired); } catch { return null; }
+}
 
 // 4. Data Story & Executive Narrative Generator (serves both /api/reports/generate and /api/datastory/generate)
 async function handleStoryGeneration(req: express.Request, res: express.Response) {
@@ -3261,39 +3315,61 @@ async function handleStoryGeneration(req: express.Request, res: express.Response
   const primaryNumCol = numCols[0]?.name || 'revenue';
   const secondaryNumCol = numCols[1]?.name || numCols[0]?.name || 'profit';
 
-  // Compute real sample aggregations for charts
-  const cat1Groups: Record<string, number> = {};
-  const cat2Groups: Record<string, number> = {};
-  const trendPoints: Array<{ name: string; [key: string]: any }> = [];
-
-  rows.forEach((r: any, idx: number) => {
-    const k1 = String(r[primaryCatCol] ?? `Item ${idx + 1}`);
-    const k2 = String(r[secondaryCatCol] ?? `Group ${idx + 1}`);
-    const v1 = typeof r[primaryNumCol] === 'number' ? r[primaryNumCol] : parseFloat(String(r[primaryNumCol] || 0).replace(/[^0-9.-]/g, '')) || 0;
-    const v2 = typeof r[secondaryNumCol] === 'number' ? r[secondaryNumCol] : parseFloat(String(r[secondaryNumCol] || 0).replace(/[^0-9.-]/g, '')) || 0;
-
-    cat1Groups[k1] = (cat1Groups[k1] || 0) + v1;
-    cat2Groups[k2] = (cat2Groups[k2] || 0) + v2;
-
-    if (idx < 12) {
-      trendPoints.push({
-        name: String(r.date || r.month || r[primaryCatCol] || `P${idx + 1}`),
-        [primaryNumCol]: Number(v1.toFixed(2)),
-        [secondaryNumCol]: Number(v2.toFixed(2)),
-        value: Number(v1.toFixed(2)),
-      });
+  // Model output uses its own casing/spacing for column names ("sales" vs
+  // "Sales", "month" vs "Month"). Building chart series from hardcoded keys
+  // produced points labelled with a different column than the chart's xAxis.
+  const normalizeColumnKey = (value: unknown) =>
+    String(value ?? '').toLowerCase().replace(/[\s_\-().[\]]+/g, '');
+  const columnByKey = new Map<string, any>();
+  columns.forEach((c: any) => columnByKey.set(normalizeColumnKey(c.name), c));
+  const resolveColumn = (raw: unknown): string | undefined => {
+    const key = normalizeColumnKey(raw);
+    if (!key) return undefined;
+    const direct = columnByKey.get(key);
+    if (direct) return direct.name;
+    const match = columns.find((c: any) => {
+      const k = normalizeColumnKey(c.name);
+      return k.includes(key) || key.includes(k);
+    });
+    return match?.name;
+  };
+  const numericValueOf = (value: unknown): number => {
+    if (typeof value === 'number' && Number.isFinite(value)) return value;
+    const parsed = parseFloat(String(value ?? '').replace(/[^0-9.-]/g, ''));
+    return Number.isFinite(parsed) ? parsed : 0;
+  };
+  /** Real aggregated series for the axes the chapter actually asked for. */
+  const buildSeries = (
+    xRaw: unknown,
+    yRaw: unknown,
+    maxPoints = 12,
+  ): { x?: string; y?: string; data: Array<Record<string, any>> } => {
+    const x = resolveColumn(xRaw) || resolveColumn(primaryCatCol) || columns[0]?.name;
+    const y = resolveColumn(yRaw) || resolveColumn(primaryNumCol) || columns[0]?.name;
+    if (!x || !y || rows.length === 0) {
+      return { x, y, data: [] };
     }
-  });
+    const xIsDate = columns.some((c: any) => c.name === x && c.type === 'date');
+    const groups = new Map<string, number>();
+    rows.forEach((row: any) => {
+      const label = row?.[x];
+      if (label === undefined || label === null || String(label).trim() === '') return;
+      const key = String(label);
+      groups.set(key, (groups.get(key) || 0) + numericValueOf(row?.[y]));
+    });
+    let entries: Array<[string, number]> = Array.from(groups.entries());
+    if (xIsDate) entries = entries.sort((a, b) => a[0].localeCompare(b[0]));
+    const data: Array<Record<string, any>> = entries.slice(0, maxPoints).map(([name, total]) => ({
+      name,
+      [y]: Number(total.toFixed(4)),
+      value: Number(total.toFixed(4)),
+    }));
+    return { x, y, data };
+  };
 
-  const chart1Data: Array<Record<string, any>> = Object.entries(cat1Groups)
-    .slice(0, 8)
-    .map(([name, val]) => ({ name, [primaryNumCol]: Number(val.toFixed(2)), value: Number(val.toFixed(2)) }));
-
-  const chart2Data: Array<Record<string, any>> = Object.entries(cat2Groups)
-    .slice(0, 8)
-    .map(([name, val]) => ({ name, [secondaryNumCol]: Number(val.toFixed(2)), value: Number(val.toFixed(2)) }));
-
-  const totalPrimaryVal = Object.values(cat1Groups).reduce((a, b) => a + b, 0);
+  const primarySeries = buildSeries(primaryCatCol, primaryNumCol);
+  const chart1Data = primarySeries.data;
+  const totalPrimaryVal = chart1Data.reduce((sum: number, point: Record<string, any>) => sum + Number(point.value || 0), 0);
   const avgPrimaryVal = rows.length ? totalPrimaryVal / rows.length : 0;
 
   try {
@@ -3316,9 +3392,9 @@ Always return pure, strictly valid JSON conforming to the requested schema.`;
 Please construct a comprehensive, multi-chapter narrative Data Story with:
 1. Title and Subtitle (in English and Arabic).
 2. Executive Summary (الملخص التنفيذي).
-3. 3 to 4 distinct Chapters (فصول سردية). Each chapter must have:
+3. Exactly 3 distinct Chapters (فصول سردية). Each chapter must have:
    - title & titleAr
-   - narrative & narrativeAr (rich, paragraph-length analytical storytelling highlighting patterns, causes, and impacts)
+   - narrative & narrativeAr (one focused paragraph; concise enough to fit a local model's output budget)
    - keyMetric: { label, labelAr, value (e.g. "+24.5%", "$1.4M"), context, contextAr, trend: "up"|"down"|"neutral" }
    - chartType: "bar" | "line" | "area" | "pie" | "radar"
    - xAxis: column name (e.g. "${primaryCatCol}")
@@ -3369,40 +3445,141 @@ Respond STRICTLY in valid JSON matching this schema:
   "recommendationsAr": ["...", "..."]
 }`;
 
-    const aiResult = await callUniversalAI({
-      provider,
-      model,
-      endpointUrl,
-      apiKey,
-      prompt,
-      systemInstruction,
-      jsonMode: true,
-    });
+    // A complete three-chapter report is ~3k output tokens. Small local models
+    // either blow past the deadline or get cut mid-JSON when asked for it in one
+    // shot, so local providers write a short outline first and then one chapter
+    // per call, each with its own token budget and deadline.
+    const LOCAL_STORY_PROVIDERS = ['ollama', 'custom_openai', 'freellmapi'];
+    const isLocalStoryProvider = LOCAL_STORY_PROVIDERS.includes(provider);
+    const STORY_TIMEOUT_MS = isLocalStoryProvider ? 360000 : 240000;
+    const OUTLINE_MAX_TOKENS = 1000;
+    const CHAPTER_MAX_TOKENS = 800;
+    const CHAPTER_TIMEOUT_MS = 180000;
 
-    if (aiResult && aiResult.text) {
-      let rawText = aiResult.text.trim();
-      const jsonMatch = rawText.match(/```(?:json)?\s*([\s\S]+?)\s*```/i);
-      if (jsonMatch) {
-        rawText = jsonMatch[1].trim();
-      } else {
-        const firstBrace = rawText.indexOf('{');
-        const lastBrace = rawText.lastIndexOf('}');
-        if (firstBrace !== -1 && lastBrace !== -1) {
-          rawText = rawText.substring(firstBrace, lastBrace + 1);
+    const stripJsonFences = (text: string): string => {
+      const match = String(text || '').match(/```(?:json)?\s*([\s\S]+?)\s*```/i);
+      return (match ? match[1] : String(text || '')).trim();
+    };
+    // Real per-dimension totals so each chapter can cite its own numbers
+    // instead of repeating the dataset-wide total.
+    const dimensionBreakdowns = catCols.slice(0, 2).map((col: any) => {
+      const series = buildSeries(col.name, primaryNumCol, 6);
+      return `${col.name}: ${series.data.map(point => `${point.name}=${point.value}`).join(', ')}`;
+    }).filter(Boolean).join('\n');
+    const datasetFacts = `Dataset: "${dataset?.name || 'Enterprise Dataset'}" (${dataset?.rowCount || rows.length} rows, ${columns.length} columns).\n` +
+      `Attributes: ${columns.map((c: any) => `${c.name} (${c.type})`).join(', ')}\n` +
+      `Key metrics: total ${primaryNumCol} = ${totalPrimaryVal.toFixed(2)}, average = ${avgPrimaryVal.toFixed(2)}.\n` +
+      (dimensionBreakdowns ? `Totals by dimension:\n${dimensionBreakdowns}\n` : '') +
+      `Top categories by ${primaryNumCol}: ${chart1Data.map(c => `${c.name}: ${c.value}`).slice(0, 5).join(', ')}`;
+    const aiLanguageRule = `Language: ${language}. If language is 'ar', every free-text value MUST be Arabic.`;
+
+    let aiResult: { text: string; modelUsed: string; durationMs: number; isLocal: boolean };
+    let data: any = null;
+
+    if (isLocalStoryProvider) {
+      const outlinePrompt = `${datasetFacts}\nFocus angle: ${focusAngle}. Tone: ${tone}. ${aiLanguageRule}\n\n` +
+        `Plan an executive data story. Return STRICT JSON only:\n` +
+        `{"title":"...","titleAr":"...","subtitle":"...","subtitleAr":"...","executiveSummary":"...","executiveSummaryAr":"...",` +
+        `"chapters":[{"title":"...","titleAr":"...","chartType":"bar|line|area|pie","xAxis":"${primaryCatCol}","yAxis":"${primaryNumCol}","chartExplanation":"...","chartExplanationAr":"..."}],` +
+        `"recommendations":["...","..."],"recommendationsAr":["...","..."]}\n` +
+        `Rules: exactly 3 chapters; xAxis/yAxis must be existing column names (${columns.map((c: any) => c.name).slice(0, 8).join(', ')}); no prose outside the JSON.`;
+
+      const outline = await callUniversalAI({
+        provider,
+        model,
+        endpointUrl,
+        apiKey,
+        prompt: outlinePrompt,
+        systemInstruction,
+        jsonMode: true,
+        maxTokens: OUTLINE_MAX_TOKENS,
+        timeoutMs: STORY_TIMEOUT_MS,
+      });
+
+      const outlineData = parseModelJsonLoose(stripJsonFences(outline.text || ''));
+      if (!outlineData || typeof outlineData !== 'object') {
+        throw new Error('AI returned unreadable JSON while planning the outline. Try a smaller model.');
+      }
+      const outlineChapters = (Array.isArray(outlineData.chapters) ? outlineData.chapters : []).slice(0, 3);
+      if (outlineChapters.length === 0) {
+        throw new Error('AI returned no chapters in the outline. Try another local model.');
+      }
+
+      const chapterDetails: any[] = [];
+      for (let chapterIndex = 0; chapterIndex < outlineChapters.length; chapterIndex += 1) {
+        const chapter = outlineChapters[chapterIndex];
+        const chapterPrompt = `${datasetFacts}\n${aiLanguageRule}\n\n` +
+          `Write chapter ${chapterIndex + 1} of the story "${outlineData.title || dataset?.name || ''}".\n` +
+          `Chapter focus: "${chapter?.title || `Chapter ${chapterIndex + 1}`}" — ${chapter?.chartType || 'bar'} chart of ${chapter?.xAxis || primaryCatCol} by ${chapter?.yAxis || primaryNumCol}.\n` +
+          `Return STRICT JSON only:\n{"narrative":"...","narrativeAr":"...","insights":["...","..."],"insightsAr":["...","..."],"takeaway":"...","takeawayAr":"...",` +
+          `"keyMetric":{"label":"...","labelAr":"...","value":"...","context":"...","contextAr":"...","trend":"up|down|neutral"}}\n` +
+          `Rules: write 2-4 full sentences (at least 40 words) interpreting the numbers; 2-3 insights that quote the real values above; no prose outside the JSON.`;
+        try {
+          const detail = await callUniversalAI({
+            provider,
+            model,
+            endpointUrl,
+            apiKey,
+            prompt: chapterPrompt,
+            systemInstruction,
+            jsonMode: true,
+            maxTokens: CHAPTER_MAX_TOKENS,
+            timeoutMs: CHAPTER_TIMEOUT_MS,
+          });
+          chapterDetails.push(parseModelJsonLoose(stripJsonFences(detail.text || '')) || {});
+        } catch (chapterError: any) {
+          // One slow chapter must not discard the chapters that did complete.
+          console.warn(`[story] chapter ${chapterIndex + 1} failed:`, chapterError?.message || chapterError);
+          chapterDetails.push({});
         }
       }
 
-      const data = JSON.parse(rawText || '{}');
+      data = {
+        ...outlineData,
+        chapters: outlineChapters.map((chapter: any, index: number) => ({ ...chapter, ...(chapterDetails[index] || {}) })),
+      };
+      aiResult = {
+        text: outline.text,
+        modelUsed: outline.modelUsed,
+        durationMs: Date.now() - startTime,
+        isLocal: true,
+      };
+    } else {
+      aiResult = await callUniversalAI({
+        provider,
+        model,
+        endpointUrl,
+        apiKey,
+        prompt,
+        systemInstruction,
+        jsonMode: true,
+        maxTokens: 4096,
+        timeoutMs: STORY_TIMEOUT_MS,
+      });
+      data = parseModelJsonLoose(stripJsonFences(aiResult.text || ''));
+    }
+
+    if (aiResult && aiResult.text) {
+      if (!data || typeof data !== 'object') {
+        throw new Error(
+          isLocalStoryProvider
+            ? 'The local model returned unreadable JSON (the response was truncated). Try a smaller model, or pull one with a larger context window.'
+            : 'AI returned unreadable JSON (the response was truncated or malformed). Try a smaller model or fewer chapters.',
+        );
+      }
       const durationMs = aiResult.durationMs || (Date.now() - startTime);
 
       // Populate chart data into generated chapters
       const chapters = (Array.isArray(data.chapters) && data.chapters.length > 0 ? data.chapters : []).map((ch: any, idx: number) => {
-        let assignedChartData = chart1Data;
-        if (ch.chartType === 'line' || ch.chartType === 'area') {
-          assignedChartData = trendPoints.length > 0 ? trendPoints : chart1Data;
-        } else if (idx % 2 === 1 && chart2Data.length > 0) {
-          assignedChartData = chart2Data;
-        }
+        // Series are built from the axes THIS chapter requested — not from a
+        // shared trend array. A chapter saying "Month × Sales" now really has
+        // month labels and sales values.
+        const chapterSeries = (Array.isArray(ch.chartData) && ch.chartData.length > 0)
+          ? ch.chartData
+          : buildSeries(ch.xAxis, ch.yAxis).data;
+        const chapterX = resolveColumn(ch.xAxis) || primarySeries.x || primaryCatCol;
+        const chapterY = resolveColumn(ch.yAxis) || primarySeries.y || primaryNumCol;
+        const seriesTotal = chapterSeries.reduce((sum: number, point: any) => sum + Number(point?.value || 0), 0);
 
         return {
           id: ch.id || `chap-${idx + 1}`,
@@ -3412,18 +3589,18 @@ Respond STRICTLY in valid JSON matching this schema:
           narrative: ch.narrative || '',
           narrativeAr: ch.narrativeAr || ch.narrative || '',
           chartType: ch.chartType || (idx === 0 ? 'bar' : idx === 1 ? 'line' : idx === 2 ? 'pie' : 'area'),
-          chartData: ch.chartData && Array.isArray(ch.chartData) && ch.chartData.length > 0 ? ch.chartData : assignedChartData,
-          xAxis: ch.xAxis || primaryCatCol,
-          yAxis: ch.yAxis || primaryNumCol,
+          chartData: chapterSeries,
+          xAxis: chapterX,
+          yAxis: chapterY,
           chartExplanation: ch.chartExplanation || 'Data distribution based on underlying attributes.',
           chartExplanationAr: ch.chartExplanationAr || 'توزيع البيانات وفقاً للمتغيرات الأساسية.',
           keyMetric: ch.keyMetric || {
-            label: isAr ? 'المؤشر الرئيسي' : 'Key Metric',
-            labelAr: 'المؤشر الرئيسي',
-            value: `${totalPrimaryVal.toLocaleString()}`,
-            context: isAr ? 'إجمالي محتسب' : 'Calculated volume',
-            contextAr: 'إجمالي محتسب',
-            trend: 'up',
+            label: isAr ? `إجمالي ${chapterY}` : `Total ${chapterY}`,
+            labelAr: `إجمالي ${chapterY}`,
+            value: `${seriesTotal.toLocaleString()}`,
+            context: isAr ? `محسوب من ${chapterSeries.length} فئة` : `Computed from ${chapterSeries.length} categories`,
+            contextAr: `محسوب من ${chapterSeries.length} فئة`,
+            trend: 'neutral',
           },
           insights: Array.isArray(ch.insights) ? ch.insights : [isAr ? 'نمط نمو متصاعد' : 'Upward growth pattern'],
           insightsAr: Array.isArray(ch.insightsAr) ? ch.insightsAr : (Array.isArray(ch.insights) ? ch.insights : ['نمط نمو متصاعد']),
@@ -3478,11 +3655,18 @@ Respond STRICTLY in valid JSON matching this schema:
     }
   } catch (err: any) {
     console.warn('AI Data Story generation notice:', err?.message || err);
+    const reason = err?.message || 'AI Data Story generation failed';
+    const timeout = /timed out|timeout|abort/i.test(reason);
     return res.status(500).json({
       error: language === 'ar'
-        ? `تعذر إنشاء قصة البيانات، يرجى توفير مفتاح API صالح.`
-        : 'Failed to generate data story. Please provide a valid API key.',
-      details: err?.message || 'AI Data Story generation failed',
+        ? (timeout
+          ? `انتهت مهلة النموذج المحلي قبل إكمال التقرير. ${reason}`
+          : `تعذر إنشاء قصة البيانات: ${reason}`)
+        : (timeout
+          ? `The model timed out before completing the report. ${reason}`
+          : `Failed to generate data story: ${reason}`),
+      details: reason,
+      code: timeout ? 'AI_TIMEOUT' : 'AI_STORY_FAILED',
     });
   }
 }

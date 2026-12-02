@@ -3,6 +3,8 @@ import { useApp } from '../../context/AppContext';
 import ActiveAiBadge from '../../components/ai/ActiveAiBadge';
 import { DataStory, DataStoryChapter } from '../../types';
 import { aiAuthHeaders } from '../../utils/aiAccessGuard';
+import { useActiveDatasetRows } from '../../hooks/useActiveDatasetRows';
+import { buildReportHtml, downloadReportFile, reportFileBase } from '../../utils/reportExport';
 import { applyBestVoice } from '../../services/bestVoice';
 import { StoryChartRenderer } from '../../components/reports/StoryChartRenderer';
 import { AlertsPanel } from '../../components/dashboards/AlertsPanel';
@@ -67,11 +69,10 @@ const PROVIDER_OPTIONS = [
   {
     id: 'ollama',
     name: 'Ollama (Private / On-Premise)',
-    models: [
-      { id: 'ollama/qwen2.5-coder:7b', name: 'Qwen 2.5 Coder 7B (Fast Local)' },
-      { id: 'ollama/llama3.3:70b', name: 'Llama 3.3 70B (High Reasoning)' },
-      { id: 'ollama/deepseek-r1:14b', name: 'DeepSeek R1 14B (Distilled Reasoning)' },
-    ],
+    // Empty on purpose: the model list comes from /api/ai/ollama/tags, i.e. the
+    // models actually pulled on this machine. A static list offered models the
+    // daemon does not have, so picking one failed on the first request.
+    models: [],
   },
   {
     id: 'qwen',
@@ -113,6 +114,7 @@ export const ReportsPage: React.FC = () => {
     workspace,
     dataStories,
     saveDataStory,
+    loadDatasetRows,
     language,
     setActiveTab: navigateTo,
     t,
@@ -121,9 +123,16 @@ export const ReportsPage: React.FC = () => {
 
   const isAr = language === 'ar';
 
+  // Reports compute on the full rows: without this the page used to post an
+  // empty `data: []` (datasets load lazily) and every generated chart was blank.
+  useActiveDatasetRows(activeDataset);
+
   // Story generation state & parameters
   const [selectedProvider, setSelectedProvider] = useState<string>(aiSettings?.activeProvider || 'gemini');
   const [selectedModel, setSelectedModel] = useState<string>(aiSettings?.activeModel || 'gemini-3.8-flash');
+  const [installedOllamaModels, setInstalledOllamaModels] = useState<string[]>([]);
+  const [ollamaModelsLoading, setOllamaModelsLoading] = useState(false);
+  const [ollamaModelsError, setOllamaModelsError] = useState('');
   const [selectedFocus, setSelectedFocus] = useState<string>('comprehensive');
   const [selectedTone, setSelectedTone] = useState<string>('executive');
   const [isGenerating, setIsGenerating] = useState(false);
@@ -150,15 +159,61 @@ export const ReportsPage: React.FC = () => {
   const [isSpeaking, setIsSpeaking] = useState(false);
   const [copiedMarkdown, setCopiedMarkdown] = useState(false);
 
-  // Update selected model when provider changes
+  // Ollama model list must reflect what is actually installed. It is refreshed
+  // whenever the local provider is selected, so a model pulled after the page
+  // loaded shows up without a reload.
   useEffect(() => {
-    const prov = PROVIDER_OPTIONS.find(p => p.id === selectedProvider);
-    if (prov && prov.models.length > 0) {
-      if (!prov.models.some(m => m.id === selectedModel)) {
-        setSelectedModel(prov.models[0].id);
-      }
+    if (selectedProvider !== 'ollama') return;
+    let alive = true;
+    setOllamaModelsLoading(true);
+    setOllamaModelsError('');
+    fetch('/api/ai/ollama/tags', { cache: 'no-store' })
+      .then(res => (res.ok ? res.json() : Promise.reject(new Error(`HTTP ${res.status}`))))
+      .then((body: any) => {
+        if (!alive) return;
+        const names = Array.isArray(body?.models)
+          ? body.models.map((m: any) => String(m?.name || '')).filter(Boolean)
+          : [];
+        setInstalledOllamaModels(names);
+        if (names.length === 0) {
+          setOllamaModelsError(isAr
+            ? 'لا يوجد نموذج Ollama مثبّت. نفّذ ollama pull <model> ثم أعد المحاولة.'
+            : 'No Ollama model is installed. Run ollama pull <model> and retry.');
+        }
+      })
+      .catch(() => {
+        if (!alive) return;
+        setInstalledOllamaModels([]);
+        setOllamaModelsError(isAr
+          ? 'تعذر الوصول إلى Ollama المحلي. تأكد من تشغيله (ollama serve).'
+          : 'Could not reach the local Ollama daemon. Make sure ollama serve is running.');
+      })
+      .finally(() => { if (alive) setOllamaModelsLoading(false); });
+    return () => { alive = false; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedProvider, language]);
+
+  const modelsForProvider = selectedProvider === 'ollama'
+    ? installedOllamaModels.map(name => ({ id: `ollama/${name}`, name }))
+    : (PROVIDER_OPTIONS.find(p => p.id === selectedProvider)?.models || []);
+  // Local generation is impossible without a pulled model — say so instead of
+  // sending a request that the daemon answers with 404.
+  const ollamaWithoutModel = selectedProvider === 'ollama' && modelsForProvider.length === 0;
+
+  // Update selected model when provider changes (or the installed list arrives)
+  useEffect(() => {
+    if (modelsForProvider.length === 0) return;
+    if (!modelsForProvider.some(m => m.id === selectedModel)) {
+      setSelectedModel(modelsForProvider[0].id);
     }
-  }, [selectedProvider, selectedModel]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedProvider, installedOllamaModels.length, selectedModel]);
+
+  // A story created by the assistant/copilot lands in the library; open the
+  // newest one so its export toolbar is available without an extra click.
+  useEffect(() => {
+    if (!activeStory && dataStories.length > 0) setActiveStory(dataStories[0]);
+  }, [dataStories, activeStory]);
 
   // Handle Speech Synthesis Read-Aloud
   const handleToggleSpeech = () => {
@@ -221,6 +276,16 @@ export const ReportsPage: React.FC = () => {
       });
       return;
     }
+    if (ollamaWithoutModel) {
+      toast({
+        title: isAr ? 'لا يوجد نموذج محلي جاهز' : 'No Local Model Ready',
+        description: isAr
+          ? 'لم يُعثر على أي نموذج Ollama مثبّت. نفّذ ollama pull <model> ثم اختره من القائمة.'
+          : 'No installed Ollama model was found. Run ollama pull <model>, then pick it from the list.',
+        variant: 'warning',
+      });
+      return;
+    }
     setIsGenerating(true);
     setGenerationStep(isAr ? '1/3: استخراج الخصائص الإحصائية والانحرافات المعيارية...' : '1/3: Extracting statistical variance & data distribution...');
 
@@ -233,11 +298,31 @@ export const ReportsPage: React.FC = () => {
     }, 2800);
 
     try {
+      // Rows are required for real chart series. Load them if the analyst came
+      // straight to Reports, and cap the payload so large datasets still fit the
+      // server body limit (10MB) instead of failing with 413.
+      let datasetForStory = activeDataset;
+      if (!Array.isArray(datasetForStory.data) || datasetForStory.data.length === 0) {
+        setGenerationStep(isAr ? '0/3: تحميل صفوف المجموعة…' : '0/3: Loading dataset rows…');
+        const loaded = await loadDatasetRows(activeDataset.id);
+        if (loaded && Array.isArray(loaded.data) && loaded.data.length > 0) datasetForStory = loaded;
+      }
+      if (!Array.isArray(datasetForStory.data) || datasetForStory.data.length === 0) {
+        throw new Error(isAr
+          ? 'لم تُحمّل صفوف المجموعة، لذلك لن تُبنى رسوم حقيقية. أعد المحاولة بعد فتح المجموعة من صفحة مجموعات البيانات.'
+          : 'Dataset rows are not loaded, so real charts cannot be built. Retry after opening the dataset once.');
+      }
+      const MAX_REPORT_ROWS = 5000;
+      const rowsForStory = datasetForStory.data.length > MAX_REPORT_ROWS
+        ? datasetForStory.data.slice(0, MAX_REPORT_ROWS)
+        : datasetForStory.data;
+      const storyDataset = { ...datasetForStory, data: rowsForStory };
+
       const res = await fetch('/api/datastory/generate', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...aiAuthHeaders() },
         body: JSON.stringify({
-          dataset: activeDataset,
+          dataset: storyDataset,
           language,
           provider: selectedProvider,
           model: selectedModel,
@@ -287,7 +372,42 @@ export const ReportsPage: React.FC = () => {
   };
 
   const handlePrint = () => {
+    // Slide and Markdown views render only part of the story, so printing from
+    // them would silently drop chapters. Switch to the full narrative first.
+    if (viewMode !== 'scrolly') {
+      setViewMode('scrolly');
+      window.setTimeout(() => window.print(), 250);
+      return;
+    }
     window.print();
+  };
+
+  const handleExportHtml = () => {
+    if (!activeStory) return;
+    downloadReportFile(
+      `${reportFileBase(activeStory)}.html`,
+      buildReportHtml(activeStory, isAr ? 'ar' : 'en'),
+      'text/html',
+    );
+    toast({
+      title: isAr ? 'تم تصدير التقرير' : 'Report Exported',
+      description: isAr ? 'ملف HTML مستقل يحتوي الرسوم والنصوص ويفتح في أي متصفح.' : 'A standalone HTML file with charts and narrative, ready for any browser.',
+      variant: 'success',
+    });
+  };
+
+  const handleExportWord = () => {
+    if (!activeStory) return;
+    downloadReportFile(
+      `${reportFileBase(activeStory)}.doc`,
+      buildReportHtml(activeStory, isAr ? 'ar' : 'en', { forWord: true }),
+      'application/msword',
+    );
+    toast({
+      title: isAr ? 'تم تصدير نسخة Word' : 'Word Copy Exported',
+      description: isAr ? 'ملف .doc قابل للتحرير في Word، وكل رسم مرفق بجدول قيمه.' : 'An editable .doc; each chart is included as its values table.',
+      variant: 'success',
+    });
   };
 
   const handleExportJson = () => {
@@ -547,6 +667,28 @@ ${(activeStory.recommendations || []).map((rec, i) => `${i + 1}. ${rec}`).join('
                 <span>PDF / Print</span>
               </button>
 
+              {/* Export HTML (standalone, charts included) */}
+              <button
+                onClick={handleExportHtml}
+                className="carbon-btn-secondary text-xs font-mono font-bold gap-1.5"
+                title={isAr ? 'تصدير HTML مستقل بالرسوم' : 'Export standalone HTML with charts'}
+                id="report-export-html-btn"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>HTML</span>
+              </button>
+
+              {/* Export Word (.doc) */}
+              <button
+                onClick={handleExportWord}
+                className="carbon-btn-secondary text-xs font-mono font-bold gap-1.5"
+                title={isAr ? 'تصدير Word قابل للتحرير' : 'Export editable Word copy'}
+                id="report-export-word-btn"
+              >
+                <FileText className="w-3.5 h-3.5" />
+                <span>Word</span>
+              </button>
+
               {/* Export JSON */}
               <button
                 onClick={handleExportJson}
@@ -636,16 +778,26 @@ ${(activeStory.recommendations || []).map((rec, i) => `${i + 1}. ${rec}`).join('
                   {isAr ? 'النموذج المختار (AI Model)' : 'Selected Model'}
                 </label>
                 <select
-                  value={selectedModel}
+                  value={modelsForProvider.some(m => m.id === selectedModel) ? selectedModel : (modelsForProvider[0]?.id || '')}
                   onChange={e => setSelectedModel(e.target.value)}
-                  className="w-full bg-[var(--cds-layer-01)] border border-[var(--cds-border-strong)] text-[var(--cds-text-01)] text-xs font-mono px-2.5 py-2 focus:border-[var(--cds-interactive-01)] focus:outline-none"
+                  disabled={ollamaWithoutModel}
+                  className="w-full bg-[var(--cds-layer-01)] border border-[var(--cds-border-strong)] text-[var(--cds-text-01)] text-xs font-mono px-2.5 py-2 focus:border-[var(--cds-interactive-01)] focus:outline-none disabled:opacity-60"
                 >
-                  {(PROVIDER_OPTIONS.find(p => p.id === selectedProvider)?.models || []).map(m => (
+                  {modelsForProvider.length === 0 ? (
+                    <option value="">
+                      {ollamaModelsLoading
+                        ? (isAr ? 'جارٍ قراءة النماذج المثبّتة…' : 'Reading installed models…')
+                        : (isAr ? 'لا توجد نماذج مثبّتة' : 'No installed models')}
+                    </option>
+                  ) : modelsForProvider.map(m => (
                     <option key={m.id} value={m.id}>
                       {m.name}
                     </option>
                   ))}
                 </select>
+                {selectedProvider === 'ollama' && ollamaModelsError && (
+                  <p className="mt-1 text-[10px] font-mono text-[#ff8389] leading-tight">{ollamaModelsError}</p>
+                )}
               </div>
 
               {/* 3. Focus Angle Picker */}
@@ -711,8 +863,8 @@ ${(activeStory.recommendations || []).map((rec, i) => `${i + 1}. ${rec}`).join('
               {/* Generate Trigger Button */}
               <button
                 onClick={handleGenerateStory}
-                disabled={isGenerating}
-                className="w-full sm:w-auto carbon-btn-primary text-xs font-mono font-bold uppercase tracking-wider gap-2 px-5 py-2.5 shadow-md"
+                disabled={isGenerating || ollamaWithoutModel}
+                className="w-full sm:w-auto carbon-btn-primary text-xs font-mono font-bold uppercase tracking-wider gap-2 px-5 py-2.5 shadow-md disabled:opacity-50"
               >
                 <Sparkles className={`w-4 h-4 ${isGenerating ? 'animate-spin text-white' : 'text-white'}`} />
                 <span>
@@ -922,7 +1074,7 @@ ${(activeStory.recommendations || []).map((rec, i) => `${i + 1}. ${rec}`).join('
 
           {/* Rendered Story View */}
           {activeStory ? (
-            <div className="bg-[var(--cds-layer-02)] border border-[var(--cds-border-subtle)] p-6 sm:p-8 space-y-6">
+            <div id="report-print-area" className="report-print-area bg-[var(--cds-layer-02)] border border-[var(--cds-border-subtle)] p-6 sm:p-8 space-y-6">
               {/* Story Meta Header */}
               <div className="border-b border-[var(--cds-border-subtle)] pb-5 space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">

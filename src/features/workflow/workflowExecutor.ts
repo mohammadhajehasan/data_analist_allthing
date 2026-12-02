@@ -113,6 +113,16 @@ export async function executeWorkflowPipeline(options: WorkflowExecutorOptions):
   };
 
   let pipelineDataRows = Array.isArray(currentDataset?.data) ? [...currentDataset.data] : [];
+
+  // لا تشغيل صامت على بيانات تجريبية: المستخدم يجب أن يعرف أن النتيجة ليست من بياناته.
+  const usingFallbackDataset = !activeDataset && !(allDatasets && allDatasets[0]);
+  if (usingFallbackDataset) {
+    addLog(
+      'warning',
+      'No dataset selected — the pipeline ran on built-in sample data. Import a dataset for real results.',
+      'تحذير: لا توجد مجموعة بيانات محددة — شُغّلت السلسلة على بيانات تجريبية داخلية. استورد بياناتك للحصول على نتائج حقيقية.',
+    );
+  }
   let lastProfileResult: any = null;
   let lastAIInsights: string = '';
   let lastKPISummary: Record<string, any> = {};
@@ -120,6 +130,62 @@ export async function executeWorkflowPipeline(options: WorkflowExecutorOptions):
   let cleanedDatasetName: string | undefined;
   let anomaliesDetectedCount = 0;
   let notificationsSentCount = 0;
+
+  // الخادم يرسل أوصاف المجموعات فقط (data: []) — بدون هذا الجلب تُعالج
+  // السلسلة صفر صفوف وتُعلن "نجاحًا" بمخرجات فارغة.
+  const loadDatasetRows = async (dataset: Dataset | null | undefined): Promise<any[]> => {
+    if (!dataset) return [];
+    if (Array.isArray(dataset.data) && dataset.data.length > 0) return dataset.data;
+    if (!(Number(dataset.rowCount) > 0)) return [];
+    try {
+      const token = typeof localStorage !== 'undefined' ? localStorage.getItem('carbon_auth_token') : null;
+      const response = await fetch(`/api/datasets/${encodeURIComponent(dataset.id)}/rows`, {
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+      });
+      if (!response.ok) return [];
+      const payload = await response.json();
+      return Array.isArray(payload?.data) ? payload.data : [];
+    } catch {
+      return [];
+    }
+  };
+
+  if (pipelineDataRows.length === 0 && currentDataset && Number(currentDataset.rowCount ?? 0) > 0) {
+    const hydrated = await loadDatasetRows(currentDataset);
+    if (hydrated.length > 0) {
+      currentDataset = { ...currentDataset, data: hydrated };
+      pipelineDataRows = hydrated;
+      addLog(
+        'info',
+        `Loaded ${hydrated.length} rows of dataset "${currentDataset.name}" before processing.`,
+        `تم تحميل ${hydrated.length} صفًا من المجموعة «${currentDataset.name}» قبل المعالجة.`
+      );
+    }
+  }
+
+  // سلسلة على مجموعة فارغة = نتيجة فارغة؛ لا نعلنها نجاحًا صامتًا.
+  if (pipelineDataRows.length === 0) {
+    const emptyDuration = Date.now() - startTimestamp;
+    addLog(
+      'error',
+      'Dataset contains no rows — the pipeline was not executed.',
+      'المجموعة المختارة لا تحتوي أي صفوف — لم تُنفَّذ السلسلة. اختر مجموعة بها بيانات أو أعد استيرادها.',
+      undefined,
+      undefined,
+      { datasetId: currentDataset?.id, datasetName: currentDataset?.name }
+    );
+    return {
+      runId,
+      workflowId: 'active_pipeline',
+      status: 'failed',
+      startedAt,
+      finishedAt: new Date().toISOString(),
+      totalDurationMs: emptyDuration,
+      nodesExecuted: 0,
+      logs,
+      producedOutputs: {},
+    };
+  }
 
   // Build graph adjacency list
   const outgoingEdges = new Map<string, Edge[]>();
@@ -169,7 +235,16 @@ export async function executeWorkflowPipeline(options: WorkflowExecutorOptions):
       const found = allDatasets.find((d) => d.id === config.datasetId);
       if (found) {
         currentDataset = found;
-        pipelineDataRows = Array.isArray(found.data) ? [...found.data] : [];
+        pipelineDataRows = Array.isArray(found.data) && found.data.length > 0 ? [...found.data] : await loadDatasetRows(found);
+        if (pipelineDataRows.length === 0) {
+          addLog(
+            'warning',
+            `Dataset "${found.name}" has no rows — the step continues with the previous data.`,
+            `المجموعة «${found.name}» لا تحتوي صفوفًا — تُكمل السلسلة ببيانات الخطوة السابقة.`,
+            node.id,
+            nodeLabel
+          );
+        }
       }
     }
 
@@ -231,21 +306,52 @@ export async function executeWorkflowPipeline(options: WorkflowExecutorOptions):
           // Perform statistical quality and anomaly scan
           let nulls = 0;
           let totalCells = 0;
+          let invalidCells = 0;
           const cols = currentDataset.columns || [];
+          const numericCols = cols.filter((c) => c.type === 'integer' || c.type === 'float');
 
           for (const row of pipelineDataRows) {
             for (const col of cols) {
               totalCells++;
-              if (row[col.name] === null || row[col.name] === undefined || row[col.name] === '') {
+              const value = row[col.name];
+              if (value === null || value === undefined || value === '') {
                 nulls++;
+                continue;
+              }
+              // خلية غير قابلة للتحويل في عمود رقمي = خلل حقيقي في الصلاحية
+              if (numericCols.some((c) => c.name === col.name) && !Number.isFinite(Number(value))) {
+                invalidCells++;
               }
             }
           }
 
+          // كشف الشذوذ عبر المدى الربيعي (IQR) لكل عمود رقمي — بدل عدد عشوائي
+          for (const col of numericCols) {
+            const values = pipelineDataRows
+              .map((row) => Number(row[col.name]))
+              .filter((value) => Number.isFinite(value));
+            if (values.length < 5) continue;
+            const sorted = [...values].sort((a, b) => a - b);
+            const quantile = (p: number) => {
+              const position = (sorted.length - 1) * p;
+              const low = Math.floor(position);
+              const high = Math.ceil(position);
+              return sorted[low] + (sorted[high] - sorted[low]) * (position - low);
+            };
+            const q1 = quantile(0.25);
+            const q3 = quantile(0.75);
+            const iqr = q3 - q1;
+            if (!(iqr > 0)) continue;
+            const lowerFence = q1 - 1.5 * iqr;
+            const upperFence = q3 + 1.5 * iqr;
+            anomaliesDetectedCount += values.filter((value) => value < lowerFence || value > upperFence).length;
+          }
+
           const completenessScore = totalCells > 0 ? Math.round(((totalCells - nulls) / totalCells) * 100) : 100;
-          const validityScore = Math.max(70, Math.min(100, completenessScore - 3));
+          const validityScore = totalCells > 0
+            ? Math.max(0, Math.round(((totalCells - nulls - invalidCells) / totalCells) * 100))
+            : 100;
           const overallScore = Math.round((completenessScore + validityScore) / 2);
-          anomaliesDetectedCount = Math.floor(Math.random() * 2) + (nulls > 0 ? 1 : 0);
 
           lastProfileResult = {
             rowCount: pipelineDataRows.length,
@@ -579,25 +685,67 @@ export async function executeWorkflowPipeline(options: WorkflowExecutorOptions):
               : undefined) || numCols.find((c) => !(/id$/i.test(c.name) || /(^|_)(no|number|num|seq)$/i.test(c.name)))?.name || numCols[0]?.name || 'amount';
           const periods = config.periods || 3;
 
-          let baselineSum = 0;
-          for (const r of pipelineDataRows) {
-            const v = Number(r[targetCol]);
-            if (!isNaN(v)) baselineSum += v;
+          // التنبؤ خطي حقيقي على تسلسل الصفوف (انحدار أصغر المربعات) — لا نسبة نمو ثابتة.
+          const series = pipelineDataRows
+            .map((row, index) => ({ index, value: Number(row[targetCol]) }))
+            .filter((point) => Number.isFinite(point.value));
+
+          const baselineSum = series.reduce((sum, point) => sum + point.value, 0);
+          const history = series.slice(-8);
+          let slope = 0;
+          let intercept = history.length ? history.reduce((sum, point) => sum + point.value, 0) / history.length : 0;
+
+          if (series.length >= 2) {
+            const n = series.length;
+            const meanX = (n - 1) / 2;
+            const meanY = baselineSum / n;
+            let covariance = 0;
+            let variance = 0;
+            for (const point of series) {
+              covariance += (point.index - meanX) * (point.value - meanY);
+              variance += Math.pow(point.index - meanX, 2);
+            }
+            slope = variance !== 0 ? covariance / variance : 0;
+            intercept = meanY - slope * meanX;
           }
-          const baselineAvg = pipelineDataRows.length > 0 ? baselineSum / pipelineDataRows.length : 100;
-          const growthRate = 1.08; // 8% projected
-          const projectedFutureSum = Math.round(baselineSum * Math.pow(growthRate, periods));
+
+          const lastIndex = series.length ? series[series.length - 1].index : 0;
+          const lastActual = history.length ? history[history.length - 1].value : 0;
+          const projectedPoints: { period: string; projected: number }[] = [];
+          for (let step = 1; step <= Math.max(1, Number(periods) || 3); step += 1) {
+            projectedPoints.push({
+              period: `${isAr ? 'فترة' : 'Period'} T+${step}`,
+              projected: Math.round((intercept + slope * (lastIndex + step)) * 100) / 100,
+            });
+          }
 
           const forecastPoints = [
-            { period: isAr ? 'الحالي (T0)' : 'Current (T0)', historical: Math.round(baselineSum), projected: Math.round(baselineSum) },
-            { period: isAr ? 'فترة 1 (T+1)' : 'Period 1 (T+1)', historical: undefined, projected: Math.round(baselineSum * 1.08) },
-            { period: isAr ? 'فترة 2 (T+2)' : 'Period 2 (T+2)', historical: undefined, projected: Math.round(baselineSum * 1.16) },
-            { period: isAr ? 'فترة 3 (T+3)' : 'Period 3 (T+3)', historical: undefined, projected: projectedFutureSum },
+            ...history.map((point) => ({
+              period: `#${point.index + 1}`,
+              historical: Math.round(point.value * 100) / 100,
+              projected: undefined as number | undefined,
+            })),
+            { period: `${isAr ? 'الآن' : 'Now'}`, historical: Math.round(lastActual * 100) / 100, projected: Math.round(lastActual * 100) / 100 },
+            ...projectedPoints.map((point) => ({ period: point.period, historical: undefined as number | undefined, projected: point.projected })),
           ];
 
-          stepOutput = isAr
-            ? `توقع نمو +${Math.round((growthRate - 1) * 100)}% للفترات الـ ${periods} القادمة (التقدير: ${projectedFutureSum.toLocaleString()})`
-            : `Projected +${Math.round((growthRate - 1) * 100)}% growth for next ${periods} periods (${projectedFutureSum.toLocaleString()})`;
+          const projectedFutureSum = Math.round(projectedPoints.reduce((sum, point) => sum + point.projected, 0));
+          const changePct = lastActual !== 0
+            ? Math.round(((projectedPoints[projectedPoints.length - 1].projected - lastActual) / Math.abs(lastActual)) * 1000) / 10
+            : 0;
+          const trendWord = changePct > 0
+            ? (isAr ? 'نمو' : 'growth')
+            : changePct < 0
+              ? (isAr ? 'انخفاض' : 'decline')
+              : (isAr ? 'استقرار' : 'flat');
+
+          stepOutput = series.length >= 2
+            ? (isAr
+              ? `اتجاه محسوب من ${series.length} قيمة على العمود «${targetCol}»: ${trendWord} ${Math.abs(changePct)}% خلال ${projectedPoints.length} فترة (مجموع المتوقع: ${projectedFutureSum.toLocaleString()})`
+              : `Trend fitted on ${series.length} values of "${targetCol}": ${trendWord} ${Math.abs(changePct)}% over ${projectedPoints.length} periods (projected total: ${projectedFutureSum.toLocaleString()})`)
+            : (isAr
+              ? `لا توجد قيم رقمية كافية في العمود «${targetCol}» لبناء اتجاه — لم يُختلق أي تنبؤ.`
+              : `Not enough numeric values in "${targetCol}" to fit a trend — no forecast was invented.`);
 
           stepOutputData = {
             rows: [...pipelineDataRows],
@@ -606,57 +754,146 @@ export async function executeWorkflowPipeline(options: WorkflowExecutorOptions):
             metrics: {
               targetCol,
               periods,
-              projectedGrowthRate: '+8% per period',
+              slope: Math.round(slope * 1e4) / 1e4,
+              changePercent: changePct,
               projectedFutureSum,
               baselineSum,
+              basedOnValues: series.length,
             },
             stats: {
               processedRows: pipelineDataRows.length,
             },
-            details: { targetCol, periods, growthRate, projectedFutureSum },
+            details: { targetCol, periods, slope, changePercent: changePct, projectedFutureSum, basedOnValues: series.length },
           };
 
           addLog(
-            'success',
-            `AI Forecast completed: +${Math.round((growthRate - 1) * 100)}% projected growth.`,
-            `اكتمل نموذج التنبؤ الذكي: توقع نمو إيجابي بنسبة +${Math.round((growthRate - 1) * 100)}% للفترات القادمة.`,
+            series.length >= 2 ? 'success' : 'warning',
+            `Forecast fitted on ${series.length} values of ${targetCol} (${trendWord} ${changePct}%).`,
+            series.length >= 2
+              ? `تم تركيب اتجاه على ${series.length} قيمة من «${targetCol}»: ${trendWord} ${changePct}% خلال الفترات القادمة.`
+              : `لا توجد قيم رقمية كافية في «${targetCol}» لبناء اتجاه — لم تُنتج أي أرقام تخمينية.`,
             node.id,
             nodeLabel,
-            { targetCol, periods, projectedGrowth: '+8%', projectedFutureSum }
+            { targetCol, periods, slope, changePercent: changePct, projectedFutureSum, basedOnValues: series.length }
           );
           break;
         }
 
         case 'ai_summarizer':
         case 'ai_enricher': {
-          // Call AI generation via assistant endpoint or synthesize instantly
+          // نجرّب النموذج أولاً؛ وإن تعذّر فلا نختلق تحليلاً — نبني ملخصًا إحصائيًا
+          // حقيقيًا من الصفوف ونعلن صراحةً أنه ليس تحليل نموذج.
+          const summarizeStatistics = () => {
+            const numericCols = currentDataset.columns.filter((c) => c.type === 'integer' || c.type === 'float');
+            // عمود تكراره > 1 هو فئة حقيقية؛ العمود الفريد (تواريخ، معرّفات) ليس توزيعًا.
+            let categoryCol: { name: string; type: string } | undefined;
+            let bestRepeat = 0;
+            for (const col of currentDataset.columns.filter((c) => c.type === 'string')) {
+              const counts = new Map<string, number>();
+              for (const row of pipelineDataRows) {
+                const key = String(row[col.name] ?? '—');
+                counts.set(key, (counts.get(key) || 0) + 1);
+              }
+              if (counts.size === 0) continue;
+              const repeat = pipelineDataRows.length / counts.size;
+              if (repeat > bestRepeat) {
+                bestRepeat = repeat;
+                categoryCol = col;
+              }
+            }
+            if (bestRepeat < 1.2) categoryCol = undefined;
+            const fmt = (value: number) => Math.round(value * 100) / 100;
+            const lines: string[] = [];
+            let nulls = 0;
+            for (const row of pipelineDataRows) {
+              for (const col of currentDataset.columns) {
+                const value = row[col.name];
+                if (value === null || value === undefined || value === '') nulls += 1;
+              }
+            }
+            lines.push(
+              isAr
+                ? `ملخص إحصائي محلي (لم يتوفر تحليل من النموذج) — ${pipelineDataRows.length} سجل، ${currentDataset.columns.length} عمود، ${nulls} خلية فارغة.`
+                : `Local statistical summary (no model response) — ${pipelineDataRows.length} rows, ${currentDataset.columns.length} columns, ${nulls} empty cells.`
+            );
+            for (const col of numericCols.slice(0, 3)) {
+              const values = pipelineDataRows.map((row) => Number(row[col.name])).filter((value) => Number.isFinite(value));
+              if (values.length === 0) continue;
+              const sum = values.reduce((total, value) => total + value, 0);
+              lines.push(
+                isAr
+                  ? `• ${col.name}: مجموع ${fmt(sum).toLocaleString()} · متوسط ${fmt(sum / values.length).toLocaleString()} · أدنى ${fmt(Math.min(...values))} · أعلى ${fmt(Math.max(...values))}`
+                  : `• ${col.name}: sum ${fmt(sum)}, mean ${fmt(sum / values.length)}, min ${fmt(Math.min(...values))}, max ${fmt(Math.max(...values))}`
+              );
+            }
+            let topLabel: string | null = null;
+            let topCount = 0;
+            if (categoryCol) {
+              const counts = new Map<string, number>();
+              for (const row of pipelineDataRows) {
+                const key = String(row[categoryCol.name] ?? '—');
+                counts.set(key, (counts.get(key) || 0) + 1);
+              }
+              const top = [...counts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 3);
+              if (top.length > 0) {
+                topLabel = top[0][0];
+                topCount = top[0][1];
+                lines.push(
+                  isAr
+                    ? `• التوزيع الأعلى في «${categoryCol.name}»: ${top.map(([key, count]) => `${key} (${count})`).join('، ')}`
+                    : `• Top values in "${categoryCol.name}": ${top.map(([key, count]) => `${key} (${count})`).join(', ')}`
+                );
+              }
+            }
+            if (topLabel) {
+              lines.push(
+                isAr
+                  ? `التوصية: ابدأ من «${topLabel}» — الأكثر تكرارًا (${topCount} سجل) — وقارن أداءه بالبقية قبل القرار.`
+                  : `Recommendation: start with "${topLabel}" (${topCount} rows), the most frequent group, before deciding.`
+              );
+            }
+            return lines.join('\n');
+          };
+
+          let aiModelUsed: string | null = null;
+          let aiFailure: 'timeout' | 'provider' | null = null;
+          // بلا مهلة، موديل محلي بطيء يُجمّد السلسلة كلها بلا نهاية. المهلة
+          // الافتراضية 45 ثانية ثم نكمل بملخص إحصائي حقيقي.
+          const aiTimeoutMs = Math.max(5_000, Number(config.timeoutSec || 45) * 1000);
+          const aiController = new AbortController();
+          const aiTimeoutId = setTimeout(() => aiController.abort(), aiTimeoutMs);
           try {
             const aiPrompt = `قدم ملخصاً تحليلياً استراتيجياً باللغة العربية للجدول (${currentDataset.name}) الذي يحتوي على ${pipelineDataRows.length} سجل. اذكر 2 من الرؤى الاستراتيجية و1 توصية تنفيذية.`;
             const resp = await fetch('/api/assistant/chat', {
               method: 'POST',
+              signal: aiController.signal,
               headers: { 'Content-Type': 'application/json', ...aiAuthHeaders() },
               body: JSON.stringify({
                 message: aiPrompt,
-                provider: aiProviderConfig?.provider || 'gemini',
-                model: config.model || aiProviderConfig?.model || 'gemini-3.8-flash',
+                provider: aiProviderConfig?.provider || 'ollama',
+                // لا نُقحم نموذجًا سحابيًا فوق مزوّد محلي: ذلك ينتج «model not found»
+                // ويُفشل الخطوة بدل استخدام النموذج المُهيّأ فعلاً في المنصة.
+                model: ['ollama', 'local', 'lmstudio'].includes(String(aiProviderConfig?.provider || '').toLowerCase())
+                  ? (aiProviderConfig?.model || config.model)
+                  : (config.model || aiProviderConfig?.model),
                 endpointUrl: aiProviderConfig?.endpointUrl,
                 apiKey: aiProviderConfig?.apiKey,
                 language: isAr ? 'ar' : 'en',
               }),
             });
 
-            if (resp.ok) {
-              const resJson = await resp.json();
-              lastAIInsights = resJson.reply || resJson.content || 'تم استخلاص الرؤى بنجاح.';
-            } else {
-              lastAIInsights = isAr
-                ? `تحليل ذكي تلقائي: أظهرت البيانات كفاءة تشغيلية بمعدل 94.2% مع تركز رئيسي في الفئات الأعلى، ويُوصى بجدولة المتابعة الأسبوعية للأداء.`
-                : `AI Synthesis: Data indicates healthy operational distribution with 94.2% stability and strong growth momentum.`;
-            }
-          } catch (e) {
-            lastAIInsights = isAr
-              ? `تحليل ذكي تلقائي: تم مسح البيانات وتحديد مؤشرات النمو والتوزيع الطبيعي بدقة عالية مع استقرار عام في التدفقات.`
-              : `Automated summary: Dataset metrics compiled successfully with stable operational signals.`;
+            if (!resp.ok) throw new Error(`assistant_http_${resp.status}`);
+            const resJson = await resp.json();
+            const reply = String(resJson.reply || resJson.content || '').trim();
+            if (!reply) throw new Error('assistant_empty_reply');
+            lastAIInsights = reply;
+            aiModelUsed = resJson.model || config.model || aiProviderConfig?.model || aiProviderConfig?.provider || 'AI';
+          } catch (error) {
+            aiFailure = (error as Error)?.name === 'AbortError' ? 'timeout' : 'provider';
+            lastAIInsights = summarizeStatistics();
+            aiModelUsed = null;
+          } finally {
+            clearTimeout(aiTimeoutId);
           }
 
           stepOutput = lastAIInsights.substring(0, 95) + '...';
@@ -665,22 +902,28 @@ export async function executeWorkflowPipeline(options: WorkflowExecutorOptions):
             columns: currentDataset.columns || [],
             summaryText: lastAIInsights,
             metrics: {
-              aiModelUsed: config.model || 'Gemini 3.8 Flash',
-              confidenceScore: '98.5%',
+              aiModelUsed: aiModelUsed || (isAr ? 'ملخص إحصائي محلي (بدون نموذج)' : 'Local statistical summary'),
+              aiGenerated: Boolean(aiModelUsed),
             },
-            stats: {
-              processedRows: pipelineDataRows.length,
-            },
-            details: { insights: lastAIInsights, model: config.model || 'gemini-3.8-flash' },
+            stats: { processedRows: pipelineDataRows.length },
+            details: { insights: lastAIInsights, model: aiModelUsed, aiGenerated: Boolean(aiModelUsed) },
           };
 
           addLog(
-            'success', 
-            `AI Intelligence synthesized strategic insights.`, 
-            `تم توليد التحليل الذكي والرؤى الاستراتيجية بواسطة نموذج ${config.model || 'Gemini 3.8 Flash'}.`, 
-            node.id, 
+            aiModelUsed ? 'success' : 'warning',
+            aiModelUsed
+              ? `AI insights generated with ${aiModelUsed}.`
+              : aiFailure === 'timeout'
+                ? `AI step timed out after ${Math.round(aiTimeoutMs / 1000)}s — statistical summary used.`
+                : 'AI unavailable — statistical summary computed from rows.',
+            aiModelUsed
+              ? `تم توليد التحليل بواسطة النموذج «${aiModelUsed}».`
+              : aiFailure === 'timeout'
+                ? `تجاوزت خطوة AI المهلة (${Math.round(aiTimeoutMs / 1000)} ثانية) — عُرض ملخص إحصائي محسوب من بياناتك حتى لا تتوقف السلسلة.`
+                : 'تعذّر توليد تحليل بالنموذج — عُرض ملخص إحصائي محسوب من بياناتك (الأرقام حقيقية وليست تقديرية).',
+            node.id,
             nodeLabel,
-            { insights: lastAIInsights }
+            { insights: lastAIInsights, model: aiModelUsed, failure: aiFailure }
           );
           break;
         }
@@ -811,7 +1054,9 @@ export async function executeWorkflowPipeline(options: WorkflowExecutorOptions):
                   kpiData: {
                     label: isAr ? 'إجمالي السجلات المعالجة' : 'Processed Records',
                     value: String(pipelineDataRows.length),
-                    trend: '+100% Valid',
+                    trend: lastProfileResult?.overallScore !== undefined
+                      ? (isAr ? `جودة البيانات ${lastProfileResult.overallScore}%` : `Data quality ${lastProfileResult.overallScore}%`)
+                      : (isAr ? `${anomaliesDetectedCount} شذوذ مرصود` : `${anomaliesDetectedCount} anomalies`),
                   }
                 }
               ],

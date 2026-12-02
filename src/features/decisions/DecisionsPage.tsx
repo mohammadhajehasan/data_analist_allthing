@@ -10,10 +10,11 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle, ArrowLeftRight, CheckCircle2, ClipboardList, Download, Factory, Gauge,
-  Layers, Package, Play, Save, Scale, Trash2, Truck, Users,
+  Layers, Package, Play, Save, Scale, SlidersHorizontal, Trash2, Truck, Users, Wand2,
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 import { DecisionLab, type CorrectionImpact } from './DecisionLab';
+import { GuidedDecision } from './GuidedDecision';
 import { DecisionStatementsCard } from './DecisionStatementsCard';
 import { api } from './api';
 import { Badge, Btn, Card, ErrorLine, Field, inputClass, nf } from './ui';
@@ -144,6 +145,9 @@ export const DecisionsPage: React.FC = () => {
   const { language } = useApp();
   const ar = language === 'ar';
 
+  // المسار المبسّط هو الافتراضي: عمود ← طلب ← قرار. الوضع المتقدم يبقى متاحًا
+  // لمن يريد القوالب واليقين والمقارنة، لكنه لم يعد نقطة البداية.
+  const [mode, setMode] = useState<'guided' | 'advanced'>('guided');
   const [health, setHealth] = useState<Health | null>(null);
   const [datasets, setDatasets] = useState<DatasetSummary[]>([]);
   const [datasetId, setDatasetId] = useState<string>('');
@@ -452,8 +456,8 @@ export const DecisionsPage: React.FC = () => {
             <h1 className="text-lg font-extrabold text-[var(--cds-text-01)]">{ar ? 'القرارات' : 'Decisions'}</h1>
             <p className="text-[11px] leading-relaxed text-[var(--cds-text-03)] mt-1 max-w-3xl">
               {ar
-                ? 'ارفع بياناتك، حدّد متطلباتك، ودَع المحلّل الرياضي يحدّد القرار الأمثل — مع إثبات رقمي لأي متطلب يحكم القرار وبكم.'
-                : 'Bring your data and requirements; a real optimizer returns the best decision and proves which requirement drives it, in numbers.'}
+                ? 'قل ما تريد تحقيقه وما لديك من حدود: نبني المعادلات ونعطيك القرار الأمثل، مع بيان الطلب الذي يحكمه وكم تساوي وحدة إضافية منه.'
+                : 'State your goal and your limits: we build the equations, return the optimal decision, and show which limit drives it and what one extra unit is worth.'}
             </p>
           </div>
         </div>
@@ -469,6 +473,33 @@ export const DecisionsPage: React.FC = () => {
         </div>
       </header>
 
+      <div className="flex w-fit items-center gap-1 rounded-lg border border-[var(--cds-border-subtle)] p-1">
+        <button
+          type="button"
+          onClick={() => setMode('guided')}
+          aria-pressed={mode === 'guided'}
+          className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-[11px] font-bold transition ${
+            mode === 'guided' ? 'bg-[var(--cds-interactive-01)] text-white' : 'text-[var(--cds-text-02)] hover:bg-[var(--cds-layer-02)]'
+          }`}
+        >
+          <Wand2 size={12} /> {ar ? 'قرار سريع' : 'Guided'}
+        </button>
+        <button
+          type="button"
+          onClick={() => setMode('advanced')}
+          aria-pressed={mode === 'advanced'}
+          className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-[11px] font-bold transition ${
+            mode === 'advanced' ? 'bg-[var(--cds-interactive-01)] text-white' : 'text-[var(--cds-text-02)] hover:bg-[var(--cds-layer-02)]'
+          }`}
+        >
+          <SlidersHorizontal size={12} /> {ar ? 'الوضع المتقدم (بيانات وقالب)' : 'Advanced (data & template)'}
+        </button>
+      </div>
+
+      {mode === 'guided' ? (
+        <GuidedDecision />
+      ) : (
+        <>
       {health && !health.available ? (
         <div className="rounded-xl border border-[var(--cds-danger)]/40 bg-[var(--cds-danger)]/5 p-3 text-[11px] text-[var(--cds-text-01)]">
           {ar
@@ -1094,6 +1125,8 @@ export const DecisionsPage: React.FC = () => {
           </ul>
         </Card>
       ) : null}
+        </>
+      )}
     </div>
   );
 };

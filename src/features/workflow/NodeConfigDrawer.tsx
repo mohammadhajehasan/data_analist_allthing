@@ -397,7 +397,7 @@ export const NodeConfigDrawer: React.FC<NodeConfigDrawerProps> = ({
                 </span>
               </div>
               <select
-                value={config.model || activeAIModelDef.id || 'gemini-3.8-flash'}
+                value={config.model || activeAIModelDef.id || ''}
                 onChange={(e) => handleConfigChange('model', e.target.value)}
                 className="w-full bg-[var(--cds-layer-01)] border border-[var(--cds-border-strong)] rounded-lg px-2.5 py-1.5 text-white focus:outline-none focus:border-[var(--cds-interactive-01)] text-xs font-mono"
               >

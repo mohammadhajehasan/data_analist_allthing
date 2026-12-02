@@ -568,3 +568,60 @@ input:disabled, textarea:disabled, select:disabled {
 [dir="rtl"] [data-testid="mobile-sidebar-drawer"] {
   --mobile-drawer-from: 16px;
 }
+
+/* ─────────────────────────────────────────────────────────────────────────
+   Print: a generated report must print as a document, not as the app shell.
+   `window.print()` previously printed the sidebar, toolbars and dark panels.
+   Only .report-print-area stays visible, on white paper.
+   ───────────────────────────────────────────────────────────────────────── */
+@media print {
+  @page { size: A4; margin: 12mm; }
+  html, body {
+    background: #ffffff !important;
+    color: #161616 !important;
+    height: auto !important;
+    overflow: visible !important;
+  }
+  body * { visibility: hidden !important; }
+  .report-print-area,
+  .report-print-area * { visibility: visible !important; }
+  .report-print-area {
+    position: absolute !important;
+    inset-inline-start: 0 !important;
+    top: 0 !important;
+    width: 100% !important;
+    max-width: none !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    border: 0 !important;
+    background: #ffffff !important;
+    box-shadow: none !important;
+    color: #161616 !important;
+  }
+  .report-print-area h1,
+  .report-print-area h2,
+  .report-print-area h3,
+  .report-print-area p,
+  .report-print-area span,
+  .report-print-area strong,
+  .report-print-area div,
+  .report-print-area li {
+    color: #161616 !important;
+  }
+  .report-print-area .prose,
+  .report-print-area [class*="bg-["] {
+    background: #ffffff !important;
+  }
+  .report-print-area section,
+  .report-print-area figure,
+  .report-print-area .recharts-wrapper {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+  .report-print-area .recharts-surface text { fill: #525252 !important; }
+  /* A hovered chart keeps its tooltip and cursor band in the captured page —
+     they are screen affordances, not part of the document. */
+  .report-print-area .recharts-tooltip-wrapper,
+  .report-print-area .recharts-tooltip-cursor { display: none !important; }
+  .no-print, nav, aside, header.app-header, button { display: none !important; }
+}

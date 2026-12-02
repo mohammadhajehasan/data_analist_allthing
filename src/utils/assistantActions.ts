@@ -42,16 +42,64 @@ export const KNOWN_WIDGET_TYPES = [
  *   ORIGINAL reply text (block included) is returned untouched.
  * - parse success → the block is removed from the returned reply text.
  */
+export interface ParsedAssistantActions {
+  /** Reply text with every successfully-parsed JSON block removed. */
+  replyContent: string;
+  /** Every action object found, in emission order. */
+  actions: AssistantAction[];
+}
+
+/**
+ * Extract ALL ```json action blocks, not just the first.
+ *
+ * Local and routed models often emit several blocks in one reply
+ * (CREATE_DASHBOARD, UPDATE_DASHBOARD, NAVIGATE). Stripping only the first one
+ * left the rest visible to the user as raw JSON, and silently dropped the
+ * action they described. Blocks that fail to parse stay in the text so nothing
+ * is lost silently.
+ */
+export function parseAssistantActions(replyContent: string): ParsedAssistantActions {
+  const text = replyContent || '';
+  const blockPattern = /```json\s*([\s\S]+?)\s*```/gi;
+  const actions: AssistantAction[] = [];
+  const spans: Array<{ start: number; end: number }> = [];
+  let match: RegExpExecArray | null;
+
+  while ((match = blockPattern.exec(text)) !== null) {
+    let parsed: any;
+    try {
+      parsed = JSON.parse(match[1]);
+    } catch {
+      continue;
+    }
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      spans.push({ start: match.index, end: match.index + match[0].length });
+      if (typeof parsed.action === 'string') actions.push(parsed as AssistantAction);
+    }
+  }
+
+  let cleaned = text;
+  for (let i = spans.length - 1; i >= 0; i -= 1) {
+    cleaned = cleaned.slice(0, spans[i].start) + cleaned.slice(spans[i].end);
+  }
+
+  return {
+    replyContent: cleaned.replace(/\n{3,}/g, '\n\n').trim(),
+    actions,
+  };
+}
+
+/**
+ * Backwards-compatible single-action helper.
+ *
+ * - no block, or a block that fails JSON.parse → original text, null action
+ * - parse success → every block is stripped and the first action returned
+ */
 export function parseAssistantAction(replyContent: string): ParsedAssistantReply {
   const text = replyContent || '';
-  const jsonActionMatch = text.match(/```json\s*([\s\S]+?)\s*```/);
-  if (!jsonActionMatch) return { replyContent: text, action: null };
-  try {
-    const action = JSON.parse(jsonActionMatch[1]) as AssistantAction;
-    return { replyContent: text.replace(jsonActionMatch[0], '').trim(), action };
-  } catch {
-    return { replyContent: text, action: null };
-  }
+  const { replyContent: cleaned, actions } = parseAssistantActions(text);
+  if (cleaned === text) return { replyContent: text, action: null };
+  return { replyContent: cleaned, action: actions[0] || null };
 }
 
 export interface AssistantActionValidation {

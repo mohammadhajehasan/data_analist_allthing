@@ -70,16 +70,11 @@ export const StoryChartRenderer: React.FC<StoryChartRendererProps> = ({
     initialType === 'pie' ? 'pie' : initialType === 'line' ? 'line' : initialType === 'area' ? 'area' : 'bar'
   );
 
-  // Normalize data for charting
+  // Normalize data for charting. Never substitute invented numbers: an empty
+  // series means the report has no computed points for this chapter, and the
+  // reader must see that instead of a plausible-looking chart.
   const formattedData = React.useMemo(() => {
-    if (!Array.isArray(data) || data.length === 0) {
-      return [
-        { name: 'Segment A', value: 4500 },
-        { name: 'Segment B', value: 3200 },
-        { name: 'Segment C', value: 2800 },
-        { name: 'Segment D', value: 1900 },
-      ];
-    }
+    if (!Array.isArray(data) || data.length === 0) return [];
     return data.map((item, idx) => {
       const name = item[xAxis] ?? item.name ?? item.label ?? `Item ${idx + 1}`;
       let val = item[yAxis] ?? item.value ?? item.amount ?? item.revenue ?? item.count;
@@ -154,6 +149,19 @@ export const StoryChartRenderer: React.FC<StoryChartRendererProps> = ({
 
       {/* Recharts Container */}
       <div className="h-64 w-full">
+        {formattedData.length === 0 ? (
+          <div className="h-full flex flex-col items-center justify-center gap-2 border border-dashed border-[var(--cds-border-subtle)] text-center px-4">
+            <BarChart3 className="w-7 h-7 text-[var(--cds-text-03)]" />
+            <p className="text-xs font-mono font-bold text-[var(--cds-text-02)]">
+              {language === 'ar' ? 'لا توجد نقاط بيانات محسوبة لهذا الرسم' : 'No computed data points for this chart'}
+            </p>
+            <p className="text-[10px] font-mono text-[var(--cds-text-03)] max-w-xs">
+              {language === 'ar'
+                ? 'لم تُرسل صفوف المجموعة عند توليد التقرير، أو أن العمودين المطلوبين غير موجودين. أعد التوليد بعد تحميل بيانات المجموعة.'
+                : 'Dataset rows were not available when the story was generated, or the requested columns do not exist. Regenerate after loading the dataset rows.'}
+            </p>
+          </div>
+        ) : (
         <ResponsiveContainer width="100%" height="100%">
           {chartType === 'bar' ? (
             <BarChart data={formattedData} margin={{ top: 10, right: 10, left: -20, bottom: 20 }}>
@@ -161,7 +169,7 @@ export const StoryChartRenderer: React.FC<StoryChartRendererProps> = ({
               <XAxis dataKey="name" stroke="#8d8d8d" fontSize={11} tickLine={false} interval={0} angle={-15} textAnchor="end" />
               <YAxis stroke="#8d8d8d" fontSize={11} tickLine={false} axisLine={false} />
               <Tooltip content={<CustomTooltip />} />
-              <Bar dataKey="value" radius={[2, 2, 0, 0]}>
+              <Bar dataKey="value" radius={[2, 2, 0, 0]} isAnimationActive={false}>
                 {formattedData.map((_, index) => (
                   <Cell key={`cell-${index}`} fill={PALETTE[index % PALETTE.length]} />
                 ))}
@@ -176,6 +184,7 @@ export const StoryChartRenderer: React.FC<StoryChartRendererProps> = ({
               <Line
                 type="monotone"
                 dataKey="value"
+                isAnimationActive={false}
                 stroke="var(--cds-interactive-01)"
                 strokeWidth={2.5}
                 dot={{ r: 4, fill: 'var(--cds-interactive-01)', stroke: '#161616', strokeWidth: 2 }}
@@ -197,6 +206,7 @@ export const StoryChartRenderer: React.FC<StoryChartRendererProps> = ({
               <Area
                 type="monotone"
                 dataKey="value"
+                isAnimationActive={false}
                 stroke="var(--cds-interactive-01)"
                 strokeWidth={2}
                 fillOpacity={1}
@@ -213,6 +223,7 @@ export const StoryChartRenderer: React.FC<StoryChartRendererProps> = ({
               <Pie
                 data={formattedData}
                 dataKey="value"
+                isAnimationActive={false}
                 nameKey="name"
                 cx="50%"
                 cy="45%"
@@ -227,6 +238,7 @@ export const StoryChartRenderer: React.FC<StoryChartRendererProps> = ({
             </PieChart>
           )}
         </ResponsiveContainer>
+        )}
       </div>
 
       {/* Analytical Explanation */}

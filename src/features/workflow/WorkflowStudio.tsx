@@ -76,6 +76,7 @@ import { WorkflowCustomNode } from './WorkflowCustomNode';
 import { WorkflowCustomEdge } from './WorkflowCustomEdge';
 import { WorkflowConnectionLine } from './WorkflowConnectionLine';
 import { OutputPanel } from './OutputPanel';
+import { buildWorkflowReportHtml, exportWorkbook, openPrintableReport } from './workflowExport';
 import { NodeConfigDrawer } from './NodeConfigDrawer';
 import { WorkflowTemplateModal } from './WorkflowTemplateModal';
 import { WorkflowGuideModal } from './WorkflowGuideModal';
@@ -995,6 +996,67 @@ const WorkflowStudioContent: React.FC = () => {
     toast.info(isAr ? 'تم نسخ السجلات إلى الحافظة' : 'Logs Copied to Clipboard');
   };
 
+  // تصدير مخرجات التشغيل كاملة: تقرير HTML (طباعة/PDF) أو مصنّف Excel لكل خطوة
+  const collectRunNodes = () =>
+    nodes
+      .filter((node) => node.data?.outputData || node.data?.lastOutput)
+      .map((node) => ({
+        id: node.id,
+        label: isAr ? (node.data.labelAr || node.data.label) : node.data.label,
+        type: node.data.nodeType,
+        status: node.data.status,
+        durationMs: node.data.executionTimeMs,
+        output: typeof node.data.lastOutput === 'string' ? node.data.lastOutput : undefined,
+        error: node.data.errorMessage,
+        summaryText: node.data.outputData?.summaryText,
+        metrics: node.data.outputData?.metrics,
+        columns: node.data.outputData?.columns,
+        rows: node.data.outputData?.rows,
+      }));
+
+  const handleExportRunReport = () => {
+    const runNodes = collectRunNodes();
+    if (runNodes.length === 0) {
+      toast.warning(
+        isAr ? 'لا توجد مخرجات لتصديرها' : 'Nothing to export yet',
+        isAr ? 'شغّل السلسلة أولاً حتى تُنتج كل خطوة مخرجاتها.' : 'Run the pipeline first so each step produces output.'
+      );
+      return;
+    }
+    const html = buildWorkflowReportHtml({
+      workflowName: isAr ? (activeWorkflow.nameAr || activeWorkflow.name) : activeWorkflow.name,
+      datasetName: lastRunResult?.producedOutputs?.cleanedDatasetName || activeDataset?.name,
+      runAt: lastRunResult?.finishedAt
+        ? new Date(lastRunResult.finishedAt).toLocaleString(isAr ? 'ar' : 'en')
+        : new Date().toLocaleString(isAr ? 'ar' : 'en'),
+      status: lastRunResult?.status || 'success',
+      durationMs: lastRunResult?.totalDurationMs || 0,
+      nodesExecuted: lastRunResult?.nodesExecuted || runNodes.length,
+      isAr,
+      aiSummary: lastRunResult?.producedOutputs?.aiSummary,
+      nodes: runNodes,
+    });
+    if (!openPrintableReport(html)) {
+      toast.warning(
+        isAr ? 'المتصفح منع فتح التقرير' : 'Popup blocked',
+        isAr ? 'اسمح بالنوافذ المنبثقة لهذا الموقع ثم أعد المحاولة.' : 'Allow popups for this site and retry.'
+      );
+    }
+  };
+
+  const handleExportRunExcel = () => {
+    const sheets = collectRunNodes()
+      .filter((node) => (node.rows?.length || 0) > 0)
+      .slice(0, 20)
+      .map((node) => ({ name: node.label, columns: node.columns || [], rows: node.rows || [] }));
+    if (!exportWorkbook(`workflow_${activeWorkflow.id}_${new Date().toISOString().slice(0, 10)}`, sheets)) {
+      toast.warning(
+        isAr ? 'لا توجد بيانات جدولية للتصدير' : 'No tabular data to export',
+        isAr ? 'شغّل السلسلة أولاً، أو صدّر من لوحة المخرجات للخطوات التي تنتج صفوفًا.' : 'Run the pipeline, or export from the output panel for steps that return rows.'
+      );
+    }
+  };
+
   // Download Logs as JSON
   const handleDownloadLogs = () => {
     const blob = new Blob([JSON.stringify({ runResult: lastRunResult, logs }, null, 2)], { type: 'application/json' });
@@ -1437,10 +1499,28 @@ const WorkflowStudioContent: React.FC = () => {
                   <button
                     onClick={handleDownloadLogs}
                     className="p-1.5 bg-[var(--cds-layer-01)] hover:bg-[var(--cds-layer-03)] text-[var(--cds-text-02)] hover:text-white rounded-lg border border-[var(--cds-border-subtle)] text-xs flex items-center gap-1 font-mono transition-colors cursor-pointer"
-                    title={isAr ? 'تحميل كملف JSON' : 'Export JSON'}
+                    title={isAr ? 'تحميل السجلات كملف JSON' : 'Export logs JSON'}
                   >
                     <Download className="w-3.5 h-3.5" />
-                    <span>{isAr ? 'تصدير' : 'Export'}</span>
+                    <span>{isAr ? 'السجلات JSON' : 'Logs JSON'}</span>
+                  </button>
+
+                  <button
+                    onClick={handleExportRunExcel}
+                    className="p-1.5 bg-[#24a148]/15 hover:bg-[#24a148]/25 text-[#42be65] rounded-lg border border-[#24a148]/40 text-xs flex items-center gap-1 font-mono transition-colors cursor-pointer"
+                    title={isAr ? 'تصدير جداول كل الخطوات إلى Excel' : 'Export every step table to Excel'}
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>{isAr ? 'مخرجات Excel' : 'Outputs Excel'}</span>
+                  </button>
+
+                  <button
+                    onClick={handleExportRunReport}
+                    className="p-1.5 bg-[#8a3ffc]/15 hover:bg-[#8a3ffc]/25 text-[#be95ff] rounded-lg border border-[#8a3ffc]/40 text-xs flex items-center gap-1 font-mono transition-colors cursor-pointer"
+                    title={isAr ? 'تقرير مخرجات كامل (طباعة / حفظ PDF)' : 'Full output report (print / Save as PDF)'}
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>{isAr ? 'تقرير المخرجات' : 'Output report'}</span>
                   </button>
 
                   <button

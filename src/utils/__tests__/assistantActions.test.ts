@@ -189,10 +189,11 @@ describe('validateAssistantAction — بنية CREATE_DASHBOARD', () => {
 
   it('نوع widget خارج القائمة المسموح → تحذير لا خطأ (ابتُلع أولاً بـ parse ثم دُقّق)', () => {
     expect(KNOWN_WIDGET_TYPES).toContain('bar');
-    const giza = parseAssistantAction(mkDashboardReply([{ type: 'hologram', title: 'من غير هذا', yAxis: 'revenue' }]));
+    expect(KNOWN_WIDGET_TYPES).not.toContain('candlestick');
+    const giza = parseAssistantAction(mkDashboardReply([{ type: 'candlestick', title: 'من غير هذا', yAxis: 'revenue' }]));
     const vg = validateAssistantAction(giza.action);
     expect(vg.valid).toBe(true);
-    expect(vg.warnings.some(w => w.includes('unknown-type:hologram'))).toBe(true);
+    expect(vg.warnings.some(w => w.includes('unknown-type:candlestick'))).toBe(true);
     expect(vg.warnings.some(w => w.startsWith('widget-0-unknown-type'))).toBe(true);
   });
 
