@@ -63,6 +63,8 @@ import { buildForecastAxisTicks, PLOT_MARGINS_PX } from '../utils/forecastAxisTi
 import { localizePhaseLabel } from '../utils/seasonalPhaseLabels';
 import { auditFeatures, describeFinding, FeatureFinding } from '../utils/modelGuard';
 import { buildProvenanceBundle, downloadBytes } from '../utils/provenanceBundle';
+import { LogisticResults } from './models/LogisticResults';
+import { buildLogisticOutcome, LogisticOutcome } from '../utils/logisticRegression';
 
 export interface DataPoint {
   index: number;
@@ -521,7 +523,7 @@ export const ModelingStudio = React.forwardRef<any, any>((props, ref) => {
     }));
   }, [data, kmeansClusters]);
 
-  const [selectedType, setSelectedType] = useState<'linear' | 'polynomial' | 'ridge' | 'kmeans'>('linear');
+  const [selectedType, setSelectedType] = useState<'linear' | 'polynomial' | 'ridge' | 'kmeans' | 'logistic'>('linear');
   const [dimension, setDimension] = useState<'2d' | '3d'>('2d');
 
   useEffect(() => {
@@ -548,6 +550,15 @@ export const ModelingStudio = React.forwardRef<any, any>((props, ref) => {
   const [cvFolds, setCvFolds] = useState<number>(5);
   const [useCvPredictions, setUseCvPredictions] = useState<boolean>(true);
   const [cvResult, setCvResult] = useState<CrossValidationResult | null>(null);
+
+  // الانحدار اللوجستي: الأوزان تُقدَّر تلقائيًا، وهذه الحالات تضبط السياسة فقط
+  const [logisticOutcome, setLogisticOutcome] = useState<LogisticOutcome | null>(null);
+  const [logisticThreshold, setLogisticThreshold] = useState<number>(0.5);
+  const [logisticAutoThreshold, setLogisticAutoThreshold] = useState<boolean>(true);
+  const [logisticAutoTune, setLogisticAutoTune] = useState<boolean>(true);
+  const [logisticLambda, setLogisticLambda] = useState<number>(0.01);
+  const [logisticBalanced, setLogisticBalanced] = useState<boolean>(true);
+  const [logisticRunId, setLogisticRunId] = useState<number>(0);
   const configFileInputRef = React.useRef<HTMLInputElement | null>(null);
 
   // Save Configuration (حفظ التكوين) to local JSON file
@@ -1879,7 +1890,84 @@ print(f"Example prediction: {prediction[0]:.6f}")
     }
   };
 
+  /**
+   * التدريب اللوجستي: لا يوجد أي وزن يدوي — الترميز والتطبيع وتقدير الأوزان
+   * وضبط التنظيم وموازنة الفئات والعتبة كلها تلقائية فوق تحقق طبقي.
+   */
+  const calculateLogistic = () => {
+    setStatusMessage(null);
+    setLogisticOutcome(null);
+
+    const records: Record<string, unknown>[] = rawJsonData.map((row) => {
+      const record: Record<string, unknown> = {};
+      headers.forEach((header, index) => {
+        record[header] = row[index];
+      });
+      return record;
+    });
+
+    const timeColumn = detectTimeColumn(headers, [yAxisCol, ...xAxisCols]);
+
+    const built = buildLogisticOutcome({
+      rows: records,
+      targetColumn: yAxisCol,
+      featureColumns: xAxisCols,
+      timeColumn,
+      autoTune: logisticAutoTune,
+      lambda: logisticLambda,
+      balanced: logisticBalanced,
+      autoThreshold: logisticAutoThreshold,
+      threshold: logisticThreshold,
+      splitEnabled: enableTrainTestSplit,
+      trainRatio: trainSplitRatio / 100,
+      seed: splitSeed,
+      language: language === 'ar' ? 'ar' : 'en',
+    });
+
+    if (!built.ok) {
+      const reason = language === 'ar' ? built.reasonAr : built.reasonEn;
+      setStatusMessage(reason);
+      addLog(`Logistic training failed: ${reason}`);
+      toast({
+        title: language === 'ar' ? 'تعذّر تدريب النموذج اللوجستي' : 'Logistic training failed',
+        description: reason,
+        variant: 'error',
+      });
+      return;
+    }
+
+    const outcome = built.outcome;
+    setLogisticOutcome(outcome);
+    setLogisticThreshold(outcome.threshold);
+    setLogisticAutoThreshold(outcome.autoThreshold);
+    setLogisticAutoTune(!!outcome.tuning);
+    setResult(null);
+    setSplitIndices(null);
+    setCvResult(null);
+    setKmeansClusters(null);
+    setFeatureFindings([]);
+    setLogisticRunId((previous) => previous + 1);
+
+    const evaluated = outcome.test ?? outcome.train;
+    addLog(
+      `[الانحدار اللوجستي] ${outcome.counts.rows} صفًا | الفئة الموجبة «${outcome.positiveLabel}» | ` +
+      `${outcome.encoder.features.length} ميزة | λ=${outcome.tuning?.best.lambda ?? logisticLambda} | ` +
+      `AUC=${evaluated.metrics.auc.toFixed(3)} | الدقة=${(evaluated.metrics.accuracy * 100).toFixed(1)}% | العتبة=${outcome.threshold.toFixed(2)}`,
+    );
+    toast({
+      title: language === 'ar' ? 'اكتمل تدريب الانحدار اللوجستي تلقائيًا' : 'Logistic regression trained',
+      description: language === 'ar'
+        ? `أوزان مقدَّرة تلقائيًا (${outcome.fit.iterations} تكرارًا) · AUC ${evaluated.metrics.auc.toFixed(3)} · العتبة ${outcome.threshold.toFixed(2)}`
+        : `Weights fitted automatically · AUC ${evaluated.metrics.auc.toFixed(3)} · threshold ${outcome.threshold.toFixed(2)}`,
+      variant: 'success',
+    });
+  };
+
   const calculateModel = () => {
+    if (selectedType === 'logistic') {
+      calculateLogistic();
+      return;
+    }
     setStatusMessage(null);
     const validatedData = prepareData(xAxisCols, yAxisCol);
     addLog(`Initiating calculation. Points: ${validatedData.length}, Type: ${selectedType}, Features: [${xAxisCols.join(', ')}], Target: ${yAxisCol}`);
@@ -3237,6 +3325,7 @@ metrics: {
             <GitBranch className="w-4 h-4 text-emerald-600" />
             {language === 'ar' ? 'مسار العمل المتكامل' : 'Pipeline'}
           </button>
+          {selectedType !== 'logistic' && (
           <button
             onClick={() => setMainViewMode('inference')}
             className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-all ${mainViewMode === 'inference' ? 'bg-[var(--cds-layer-01)] text-amber-600 shadow-sm' : 'text-[var(--cds-text-02)] hover:text-[var(--cds-text-01)]'}`}
@@ -3244,6 +3333,8 @@ metrics: {
             <Zap className="w-4 h-4 text-amber-500" />
             {language === 'ar' ? 'التوقعات والحساسية' : 'Inference'}
           </button>
+          )}
+          {selectedType !== 'logistic' && (
           <button
             onClick={() => setMainViewMode('forecast')}
             className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-all ${mainViewMode === 'forecast' ? 'bg-[var(--cds-layer-01)] text-rose-600 shadow-sm' : 'text-[var(--cds-text-02)] hover:text-[var(--cds-text-01)]'}`}
@@ -3251,6 +3342,7 @@ metrics: {
             <TrendingUp className="w-4 h-4 text-rose-500" />
             {language === 'ar' ? 'التنبؤ والاستشراف' : 'Forecast'}
           </button>
+          )}
         </div>
       </div>
       
@@ -3419,6 +3511,8 @@ metrics: {
                       setSelectedType(e.target.value as any);
                       setResult(null);
                       setKmeansClusters(null);
+                      setLogisticOutcome(null);
+                      setMainViewMode('studio');
                     }} 
                     className="w-full h-10 px-3 bg-[var(--cds-layer-01)] border border-[var(--cds-border-subtle)] rounded-lg text-xs font-semibold text-[var(--cds-text-01)] focus:ring-2 focus:ring-blue-500/50 focus:border-blue-500 outline-none transition-all"
                   >
@@ -3431,6 +3525,7 @@ metrics: {
                     <option value="ridge">
                       {xAxisCols.length > 1 ? (language === 'ar' ? 'انحدار الحافة (Ridge L2 Regression)' : 'Multivariate Ridge Regression') : (language === 'ar' ? 'انحدار الحافة (Ridge L2 Regression)' : 'Ridge Regression')}
                     </option>
+                    <option value="logistic">{language === 'ar' ? 'التصنيف اللوجستي (Logistic Regression)' : 'Logistic Regression (Classification)'}</option>
                     <option value="kmeans">{language === 'ar' ? 'عنقدة كMeans (K-Means Clustering)' : 'K-Means Clustering'}</option>
                   </select>
                 </div>
@@ -3441,7 +3536,7 @@ metrics: {
                     <label className="text-xs font-bold text-[var(--cds-text-03)] uppercase tracking-wider block">
                       {language === 'ar' ? '2. المعاملات والضبط الفائق (Hyperparameters):' : '2. Hyperparameter Settings:'}
                     </label>
-                    {selectedType !== 'kmeans' && (
+                    {selectedType !== 'kmeans' && selectedType !== 'logistic' && (
                       <button
                         type="button"
                         onClick={() => setIsGridSearchOpen(true)}
@@ -3577,7 +3672,7 @@ metrics: {
               </div>
 
               {/* Train / Test Data Split & Out-of-Sample Evaluation Settings */}
-              {selectedType !== 'kmeans' && (
+              {selectedType !== 'kmeans' && selectedType !== 'logistic' && (
                 <div className="p-4 bg-[var(--cds-layer-01)] border-t border-[var(--cds-border-subtle)] space-y-3">
                   <div className="flex flex-wrap items-center justify-between gap-3">
                     <div className="flex items-center gap-2.5">
@@ -3825,6 +3920,131 @@ language === 'ar'
                 </div>
               )}
 
+              {/* إعدادات الانحدار اللوجستي: سياسات فقط، والأوزان تُقدَّر تلقائيًا */}
+              {selectedType === 'logistic' && (
+                <div className="p-4 bg-[var(--cds-layer-01)] border-t border-[var(--cds-border-subtle)] space-y-3">
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div className="flex items-center gap-2.5">
+                      <div className="w-8 h-8 rounded-lg bg-blue-500/10 flex items-center justify-center text-blue-600 dark:text-blue-400">
+                        <Sparkles className="w-4 h-4" />
+                      </div>
+                      <div>
+                        <span className="text-xs font-bold text-[var(--cds-text-01)]">
+                          {language === 'ar' ? 'الضبط التلقائي للانحدار اللوجستي:' : 'Logistic auto configuration:'}
+                        </span>
+                        <p className="text-[11px] text-[var(--cds-text-03)]">
+                          {language === 'ar'
+                            ? 'لا تُدخل أوزانًا: تُقدَّر بـNewton/IRLS بعد التطبيع، ويُختار التنظيم والموازنة والعتبة عبر تحقق تبادلي طبقي.'
+                            : 'No manual weights: fitted by Newton/IRLS after scaling; regularization, class weights and threshold chosen by stratified CV.'}
+                        </p>
+                      </div>
+                    </div>
+                    <label className="flex items-center gap-2 bg-[var(--cds-layer-02)] px-3 py-1.5 rounded-lg border border-[var(--cds-border-subtle)] cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={logisticAutoTune}
+                        onChange={(event) => setLogisticAutoTune(event.target.checked)}
+                        className="rounded text-blue-600 focus:ring-blue-500 w-4 h-4"
+                      />
+                      <span className="text-xs font-semibold text-[var(--cds-text-02)]">
+                        {language === 'ar' ? 'اختيار λ والموازنة تلقائيًا' : 'Auto-select λ & class weight'}
+                      </span>
+                    </label>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-3">
+                    <div className={`flex items-center gap-2 px-3 py-1.5 rounded-lg border border-[var(--cds-border-subtle)] ${logisticAutoTune ? 'bg-[var(--cds-layer-02)] opacity-60' : 'bg-[var(--cds-layer-01)]'}`}>
+                      <span className="text-xs font-semibold text-[var(--cds-text-02)]">{language === 'ar' ? 'التنظيم λ:' : 'L2 λ:'}</span>
+                      <input
+                        type="number"
+                        step="0.001"
+                        min={0.0001}
+                        max={100}
+                        value={logisticAutoTune ? (logisticOutcome?.tuning?.best.lambda ?? '') : logisticLambda}
+                        placeholder={language === 'ar' ? 'تلقائي' : 'auto'}
+                        disabled={logisticAutoTune}
+                        onChange={(event) => setLogisticLambda(Math.max(0.0001, Number(event.target.value)))}
+                        className="w-20 bg-transparent text-center text-xs font-bold font-mono text-amber-600 focus:outline-none disabled:cursor-not-allowed"
+                      />
+                    </div>
+
+                    <label className={`flex items-center gap-2 px-3 py-1.5 rounded-lg border border-[var(--cds-border-subtle)] cursor-pointer ${logisticAutoTune ? 'bg-[var(--cds-layer-02)] opacity-60' : 'bg-[var(--cds-layer-01)]'}`}>
+                      <input
+                        type="checkbox"
+                        checked={logisticBalanced}
+                        disabled={logisticAutoTune}
+                        onChange={(event) => setLogisticBalanced(event.target.checked)}
+                        className="rounded text-emerald-600 focus:ring-emerald-500 w-4 h-4"
+                      />
+                      <span className="text-xs font-semibold text-[var(--cds-text-02)]">
+                        {language === 'ar' ? 'موازنة الفئات' : 'Class weighting'}
+                      </span>
+                    </label>
+
+                    <label className="flex items-center gap-2 bg-[var(--cds-layer-01)] px-3 py-1.5 rounded-lg border border-[var(--cds-border-subtle)] cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={logisticAutoThreshold}
+                        onChange={(event) => setLogisticAutoThreshold(event.target.checked)}
+                        className="rounded text-amber-600 focus:ring-amber-500 w-4 h-4"
+                      />
+                      <span className="text-xs font-semibold text-[var(--cds-text-02)]">
+                        {language === 'ar' ? 'عتبة تلقائية (أفضل F1)' : 'Auto threshold (best F1)'}
+                      </span>
+                    </label>
+
+                    {!logisticAutoThreshold && (
+                      <div className="flex items-center gap-2 bg-[var(--cds-layer-01)] px-3 py-1.5 rounded-lg border border-[var(--cds-border-subtle)]">
+                        <span className="text-xs font-semibold text-[var(--cds-text-02)]">{language === 'ar' ? 'العتبة:' : 'Threshold:'}</span>
+                        <input
+                          type="number"
+                          step="0.01"
+                          min={0.05}
+                          max={0.95}
+                          value={logisticThreshold}
+                          onChange={(event) => setLogisticThreshold(Math.min(0.95, Math.max(0.05, Number(event.target.value))))}
+                          className="w-16 bg-transparent text-center text-xs font-bold font-mono text-amber-600 focus:outline-none"
+                        />
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-3 pt-2 border-t border-[var(--cds-border-subtle)]/70">
+                    <label className="flex items-center gap-2 bg-[var(--cds-layer-01)] px-3 py-1.5 rounded-lg border border-[var(--cds-border-subtle)] cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={enableTrainTestSplit}
+                        onChange={(event) => setEnableTrainTestSplit(event.target.checked)}
+                        className="rounded text-indigo-600 focus:ring-indigo-500 w-4 h-4"
+                      />
+                      <span className="text-xs font-semibold text-[var(--cds-text-02)]">
+                        {language === 'ar' ? 'تقسيم طبقي للتدريب/الاختبار' : 'Stratified train/test split'}
+                      </span>
+                    </label>
+                    {enableTrainTestSplit && (
+                      <div className="flex items-center gap-2 bg-[var(--cds-layer-01)] px-3 py-1.5 rounded-lg border border-[var(--cds-border-subtle)]">
+                        <span className="text-xs font-semibold text-[var(--cds-text-02)]">
+                          {language === 'ar' ? `تدريب ${trainSplitRatio}% / اختبار ${100 - trainSplitRatio}%` : `Train ${trainSplitRatio}% / Test ${100 - trainSplitRatio}%`}
+                        </span>
+                        <input
+                          type="range"
+                          min={50}
+                          max={90}
+                          step={5}
+                          value={trainSplitRatio}
+                          onChange={(event) => setTrainSplitRatio(Number(event.target.value))}
+                          className="w-28 h-2 bg-gray-200 dark:bg-gray-700 rounded-lg appearance-none cursor-pointer accent-indigo-600"
+                          aria-label={language === 'ar' ? 'نسبة التدريب' : 'Training ratio'}
+                        />
+                      </div>
+                    )}
+                    <span className="text-[10px] text-[var(--cds-text-03)] font-mono">
+                      {language === 'ar' ? '5-Fold Stratified CV للضبط' : '5-fold stratified CV for tuning'}
+                    </span>
+                  </div>
+                </div>
+              )}
+
               {/* Step 3: Action Toolbar - Solid Row with Unified Height Buttons */}
               <div className="p-4 bg-[var(--cds-layer-02)] flex flex-wrap gap-3 items-center justify-between border-t border-[var(--cds-border-subtle)]">
                 <div className="flex flex-wrap items-center gap-2.5">
@@ -3836,7 +4056,7 @@ language === 'ar'
                     <span>{language === 'ar' ? 'تدريب وحساب النموذج' : 'Compute Model'}</span>
                   </button>
 
-                  {selectedType !== 'kmeans' && (
+                  {selectedType !== 'kmeans' && selectedType !== 'logistic' && (
                     <button
                       type="button"
                       onClick={() => setIsGridSearchOpen(true)}
@@ -3932,12 +4152,14 @@ language === 'ar'
                     </button>
                   )}
                   
+                  {selectedType !== 'logistic' && (
                   <button 
                     onClick={exportCSV} 
                     className="flex items-center gap-2 bg-[var(--cds-layer-01)] hover:bg-[var(--cds-layer-03)] text-[var(--cds-text-02)] hover:text-[var(--cds-text-01)] h-10 px-4 rounded-lg text-xs font-semibold border border-[var(--cds-border-subtle)] transition-colors active:scale-95 cursor-pointer"
                   >
                     <span>{language === 'ar' ? 'تصدير (CSV)' : 'Export CSV'}</span>
                   </button>
+                  )}
 
                   <button
                     onClick={exportProvenanceBundle}
@@ -3972,7 +4194,24 @@ language === 'ar'
               </div>
             </div>
 
+            {/* نتائج الانحدار اللوجستي */}
+            {selectedType === 'logistic' && logisticOutcome && (
+              <LogisticResults
+                key={logisticRunId}
+                outcome={logisticOutcome}
+                language={language as 'ar' | 'en'}
+                threshold={logisticThreshold}
+                autoThreshold={logisticAutoThreshold}
+                onThresholdChange={(value) => {
+                  setLogisticThreshold(value);
+                  setLogisticAutoThreshold(false);
+                }}
+                onRetune={calculateLogistic}
+              />
+            )}
+
             {/* True Function Overlay Controls */}
+            {selectedType !== 'logistic' && (
             <div className="bg-emerald-500/5 dark:bg-emerald-950/20 border border-emerald-500/20 p-4 rounded-xl flex flex-wrap items-center justify-between gap-4">
               <div className="flex flex-wrap items-center gap-3 flex-1 min-w-[280px]">
                 <label className="flex items-center gap-2 cursor-pointer font-bold text-xs text-emerald-800 dark:text-emerald-300 shrink-0">
@@ -4020,6 +4259,7 @@ language === 'ar'
                 </button>
               </div>
             </div>
+            )}
 
           {/* Pre-training feature audit: leakage, duplicates, dead columns */}
           {featureFindings.length > 0 && (
@@ -4689,7 +4929,7 @@ language === 'ar'
           )}
 
           {/* Interactive Visualizations & Data Comparison Section */}
-          <div className="bg-[var(--cds-layer-01)] rounded-lg border border-[var(--cds-border-subtle)] shadow-sm overflow-hidden">
+          <div className={`bg-[var(--cds-layer-01)] rounded-lg border border-[var(--cds-border-subtle)] shadow-sm overflow-hidden ${selectedType === 'logistic' ? 'hidden' : ''}`}>
             {/* Viz Navigation Tabs */}
             <div className="flex flex-wrap items-center justify-between border-b border-[var(--cds-border-subtle)] px-4 py-3 bg-[var(--cds-layer-02)]">
               <div className="flex items-center gap-2">
@@ -5284,7 +5524,7 @@ language === 'ar'
         </div>
 
         {/* SIDE PANEL: Saved Models with Advanced Radar Comparison */}
-        <div className="xl:col-span-1 bg-[var(--cds-layer-01)] p-4 rounded-lg border border-[var(--cds-border-subtle)] shadow-sm flex flex-col h-full max-h-[850px]">
+        <div className={`xl:col-span-1 bg-[var(--cds-layer-01)] p-4 rounded-lg border border-[var(--cds-border-subtle)] shadow-sm flex flex-col h-full max-h-[850px] ${selectedType === 'logistic' ? 'hidden' : ''}`}>
           {/* Header */}
           <div className="flex flex-col gap-2.5 border-b border-[var(--cds-border-subtle)] pb-3 mb-3 shrink-0">
             <div className="flex items-center justify-between">
@@ -6597,7 +6837,7 @@ language === 'ar'
         isOpen={isGridSearchOpen}
         onClose={() => setIsGridSearchOpen(false)}
         data={data}
-        currentModelType={selectedType}
+        currentModelType={selectedType === 'logistic' ? 'linear' : selectedType}
         currentDegree={degree}
         currentAlpha={alpha}
         currentInteractions={includeInteractions}
