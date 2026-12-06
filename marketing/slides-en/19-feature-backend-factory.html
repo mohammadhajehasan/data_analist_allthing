@@ -1,0 +1,48 @@
+<!DOCTYPE html>
+<html dir="ltr" lang="en">
+<head>
+<style>
+html, body { margin: 0; padding: 0; }
+body {
+  width: 720pt; height: 405pt;
+  box-sizing: border-box;
+  padding: 36pt 60pt 48pt 60pt;
+  display: flex; flex-direction: column;
+  overflow: hidden;
+  background: #0b1220;
+  font-family: Arial, sans-serif;
+}
+.tag { display: flex; background: #0f2744; border-radius: 14pt; padding: 5pt 14pt; width: 250pt; margin-bottom: 14pt; }
+.tag p { color: #60a5fa; font-size: 11pt; font-weight: bold; margin: 0; }
+h1 { color: #ffffff; font-size: 25pt; margin: 0 0 8pt 0; }
+h2 { color: #94a3b8; font-size: 12.5pt; margin: 0 0 20pt 0; font-weight: normal; line-height: 1.5; }
+.grid { display: flex; flex-direction: row; gap: 14pt; flex: 1 1 0; min-height: 0; }
+.card {
+  flex: 1 1 0; min-width: 0; min-height: 0;
+  background: #141b2e; border: 1pt solid #1f2a44; border-radius: 10pt;
+  padding: 16pt; display: flex; flex-direction: column;
+}
+.card h3 { color: #60a5fa; font-size: 13pt; margin: 0 0 8pt 0; }
+.card p { color: #94a3b8; font-size: 10pt; line-height: 1.5; margin: 0; }
+</style>
+</head>
+<body>
+<div class="tag"><p>SCHEMA DESIGN & BACKEND FACTORY</p></div>
+<h1>Schema & Backend — From Visual Diagrams to Live APIs</h1>
+<h2>Design diagrams with draw.io styling, generate multi-dialect SQL DDL, and scaffold full backend projects in one click</h2>
+<div class="grid">
+  <div class="card">
+    <h3>Visual Canvas & draw.io Support</h3>
+    <p>Seamlessly import and export XML, PNG, and SVG diagrams with automated detection of primary keys and relationships (1:1, 1:M, M:M).</p>
+  </div>
+  <div class="card">
+    <h3>Multi-Dialect SQL DDL</h3>
+    <p>Generate clean, production-grade schema DDL tailored for PostgreSQL, MySQL, SQLite, Oracle, and Microsoft SQL Server.</p>
+  </div>
+  <div class="card">
+    <h3>Backend Factory (Express / FastAPI)</h3>
+    <p>Automatically scaffold complete backend services with models, database configurations, and CRUD routes ready to download as a ZIP.</p>
+  </div>
+</div>
+</body>
+</html>

@@ -28,6 +28,10 @@ coverage/
 # Local Claude agent settings on this machine
 .claude/
 
+# جلسات متصفح وشاشات إطارات الفيديو — ضخمة ومؤقتة
+.tmp-browser/
+marketing/video-frames/
+
 # آثار جلسات تطوير قديمة — ممنوع الالتزام بها بعد الآن
 /patch_*.js
 /page-*.yml
