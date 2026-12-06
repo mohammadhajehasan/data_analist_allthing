@@ -66,7 +66,7 @@ export const ResetPasswordPanel: React.FC<ResetPasswordPanelProps> = ({ lang, on
         verify: 'تحقق من الرمز', verifying: 'جاري التحقق...',
         newPass: 'كلمة المرور الجديدة', confirm: 'تأكيد كلمة المرور',
         save: 'تعيين كلمة المرور', saving: 'جاري التعيين...',
-        mismatch: 'كلمتا المرور غير متطابقتين', short: 'كلمة المرور قصيرة (6 أحرف على الأقل)',
+        mismatch: 'كلمتا المرور غير متطابقتين', short: 'كلمة المرور يجب أن تكون 8 أحرف على الأقل مع حرف ورقم',
         invalidPhone: 'رقم الهاتف لا يطابق نمط هذه الدولة', done: 'تم تعيين كلمة المرور! سجّل الدخول بالجديدة.',
       }
     : {
@@ -82,7 +82,7 @@ export const ResetPasswordPanel: React.FC<ResetPasswordPanelProps> = ({ lang, on
         verify: 'Verify code', verifying: 'Verifying...',
         newPass: 'New password', confirm: 'Confirm password',
         save: 'Set new password', saving: 'Setting...',
-        mismatch: "Passwords don't match", short: 'Password too short (min 6 chars)',
+        mismatch: "Passwords don't match", short: 'Password must be at least 8 characters with a letter and a number',
         invalidPhone: "Number doesn't match this country's format", done: 'Password set! Sign in with it now.',
       };
 
@@ -133,7 +133,12 @@ export const ResetPasswordPanel: React.FC<ResetPasswordPanelProps> = ({ lang, on
 
   const confirm = async () => {
     setError(null);
-    if (password.length < 6) { setError(T.short); return; }
+    // نفس سياسة التسجيل: 8 أحرف + حرف + رقم. سياسة أضعف هنا كانت تُقفل الحساب
+    // لأن نموذج الدخول يفرض 8 أحرف.
+    if (password.length < 8 || !/[a-zA-Z\u0600-\u06FF]/.test(password) || !/\d/.test(password)) {
+      setError(T.short);
+      return;
+    }
     if (password !== confirmPassword) { setError(T.mismatch); return; }
     // الهوية التي سنعيدها لشاشة الدخول: الهدف نفسي (بريد أو +هاتف) — الخادم يقبل الاثنين.
     const identity = channel === 'email' ? email.trim() : targetString || '';
@@ -182,7 +187,7 @@ export const ResetPasswordPanel: React.FC<ResetPasswordPanelProps> = ({ lang, on
               {channel === 'email' ? (
                 <input
                   type="email" value={email} onChange={(e) => setEmail(e.target.value)} dir="ltr"
-                  placeholder={T.email} required
+                  placeholder={T.email} aria-label={T.email} autoComplete="email" required
                   className={`${inputCls} text-left`}
                 />
               ) : (
@@ -260,6 +265,7 @@ export const ResetPasswordPanel: React.FC<ResetPasswordPanelProps> = ({ lang, on
                   ref={codeRef} value={code}
                   onChange={(e) => setCode(e.target.value.replace(/[^0-9]/g, '').slice(0, 6))}
                   inputMode="numeric" maxLength={6} dir="ltr" placeholder="•• •• ••"
+                  aria-label={T.enterCode} autoComplete="one-time-code"
                   className={`${inputCls} text-center tracking-[8px] font-mono text-lg flex-1`}
                 />
                 <button
@@ -305,7 +311,8 @@ export const ResetPasswordPanel: React.FC<ResetPasswordPanelProps> = ({ lang, on
           <div className="relative">
             <input
               type={showPass ? 'text' : 'password'} value={password}
-              onChange={(e) => setPassword(e.target.value)} placeholder={T.newPass} dir="ltr" required minLength={6}
+              onChange={(e) => setPassword(e.target.value)} placeholder={T.newPass} aria-label={T.newPass}
+              autoComplete="new-password" dir="ltr" required minLength={8}
               className={`${inputCls} pe-10`}
             />
             <button
@@ -317,11 +324,12 @@ export const ResetPasswordPanel: React.FC<ResetPasswordPanelProps> = ({ lang, on
           </div>
           <input
             type={showPass ? 'text' : 'password'} value={confirmPassword}
-            onChange={(e) => setConfirmPassword(e.target.value)} placeholder={T.confirm} dir="ltr" required minLength={6}
+            onChange={(e) => setConfirmPassword(e.target.value)} placeholder={T.confirm} aria-label={T.confirm}
+            autoComplete="new-password" dir="ltr" required minLength={8}
             className={inputCls}
           />
           <button
-            type="button" disabled={busy || password.length < 6 || password !== confirmPassword}
+            type="button" disabled={busy || password.length < 8 || password !== confirmPassword}
             onClick={confirm}
             className="w-full py-2.5 bg-[var(--cds-interactive-01)] hover:bg-[#0353e9] disabled:opacity-60 text-white text-sm font-semibold rounded-lg transition-colors flex items-center justify-center gap-2"
           >
@@ -332,7 +340,7 @@ export const ResetPasswordPanel: React.FC<ResetPasswordPanelProps> = ({ lang, on
       )}
 
       {error && (
-        <div className="text-xs text-[#ff8389] bg-[#da1e28]/15 border border-[#da1e28]/40 rounded-lg px-3 py-2">
+        <div role="alert" aria-live="assertive" className="text-xs text-[#ff8389] bg-[#da1e28]/15 border border-[#da1e28]/40 rounded-lg px-3 py-2">
           {error}
         </div>
       )}

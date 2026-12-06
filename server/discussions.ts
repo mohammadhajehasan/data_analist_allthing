@@ -33,6 +33,10 @@ const SCHEMA = [
   author_name TEXT NOT NULL,
   body TEXT NOT NULL,
   image_data TEXT,
+  audio_data TEXT,
+  reply_to TEXT,
+  reply_author TEXT,
+  reply_snippet TEXT,
   snapshot_source TEXT,
   created_at TEXT NOT NULL
 )`,
@@ -56,13 +60,51 @@ const SCHEMA = [
   `CREATE INDEX IF NOT EXISTS idx_dmem_user ON discussion_members(user_id)`,
 ];
 
+/**
+ * أعمدة أُضيفت بعد إنشاء الجداول: الرسائل الصوتية والرد على رسالة محددة.
+ * CREATE TABLE IF NOT EXISTS لا يعدّل جدولًا قائمًا، فتُرقّى الأعمدة هنا —
+ * وكل ALTER في محاولة مستقلة كي لا يُسقط العمودُ الموجود بقية الترقية.
+ */
+const MESSAGE_COLUMNS: Array<{ name: string; ddl: string }> = [
+  { name: 'audio_data', ddl: 'ALTER TABLE discussion_messages ADD COLUMN audio_data TEXT' },
+  { name: 'reply_to', ddl: 'ALTER TABLE discussion_messages ADD COLUMN reply_to TEXT' },
+  { name: 'reply_author', ddl: 'ALTER TABLE discussion_messages ADD COLUMN reply_author TEXT' },
+  { name: 'reply_snippet', ddl: 'ALTER TABLE discussion_messages ADD COLUMN reply_snippet TEXT' },
+];
+
+async function migrateMessageColumns(): Promise<void> {
+  const info = await rows<{ name: string }>('PRAGMA table_info(discussion_messages)');
+  const existing = new Set(info.map(c => String(c.name)));
+  for (const column of MESSAGE_COLUMNS) {
+    if (existing.has(column.name)) continue;
+    try {
+      await run(column.ddl);
+    } catch (error: any) {
+      // سباق بين عمليتين على نفس القاعدة: العمود موجود إذن، وهذا نجاح لا فشل.
+      if (!/duplicate column/i.test(String(error?.message || error))) {
+        console.warn('[discussions] column migration failed:', column.name, error?.message || error);
+      }
+    }
+  }
+}
+
 let schemaReady: Promise<void> | null = null;
 function init(): Promise<void> {
-  schemaReady ??= ensureSchema(turso(), SCHEMA).catch(err => {
-    schemaReady = null;
-    throw err;
-  });
+  schemaReady ??= ensureSchema(turso(), SCHEMA)
+    .then(() => migrateMessageColumns())
+    .catch(err => {
+      schemaReady = null;
+      throw err;
+    });
   return schemaReady;
+}
+
+/**
+ * إنشاء مخطط المناقشات قبل أي استعلام — تستدعيه المهام المجدولة عند الإقلاع،
+ * لأن أول استعلام لجدول discussions كان يفشل (no such table) ويُسقط العملية.
+ */
+export function ensureDiscussionsSchema(): Promise<void> {
+  return init();
 }
 
 export interface DiscussionSummary {
@@ -75,7 +117,7 @@ export interface DiscussionSummary {
   members: { id: string; name: string; role: 'owner' | 'moderator' | 'member' }[];
   memberCount: number;
   messageCount: number;
-  lastMessage: { body: string; authorName: string; createdAt: string; imageData: string | null } | null;
+  lastMessage: { body: string; authorName: string; createdAt: string; imageData: string | null; hasAudio?: boolean } | null;
   isMember: boolean;
   isOwner: boolean;
   /** True when this user is a moderator of the group (invite/remove rights). */
@@ -94,6 +136,12 @@ export interface DiscussionMessage {
   body: string;
   /** Optional inline screenshot: a data URL (data:image/png;base64,...) */
   imageData: string | null;
+  /** Optional voice note: a data URL (data:audio/webm;base64,...) recorded in the browser. */
+  audioData?: string | null;
+  /** Message this one replies to (WhatsApp-style quote), with the quoted snapshot. */
+  replyTo?: string | null;
+  replyAuthor?: string | null;
+  replySnippet?: string | null;
   /** For shared snapshots only: 'dashboard' | 'reports' — powers per-tab unread badges. */
   snapshotSource?: string | null;
   createdAt: string;
@@ -217,7 +265,8 @@ export async function listDiscussionsForUser(userId: string): Promise<{ mine: Di
   `);
 
   const lastMessages = await rows<any>(`
-    SELECT m.discussion_id, m.body, m.author_name, m.created_at, m.image_data
+    SELECT m.discussion_id, m.body, m.author_name, m.created_at, m.image_data,
+      (m.audio_data IS NOT NULL) AS has_audio
     FROM discussion_messages m
     JOIN (
       SELECT discussion_id, MAX(created_at) AS max_created
@@ -251,7 +300,7 @@ export async function listDiscussionsForUser(userId: string): Promise<{ mine: Di
       memberCount: row.member_count, messageCount: row.message_count,
       members,
       lastMessage: lm
-        ? { body: lm.body, authorName: lm.author_name, createdAt: lm.created_at, imageData: lm.image_data || null }
+        ? { body: lm.body, authorName: lm.author_name, createdAt: lm.created_at, imageData: lm.image_data || null, hasAudio: Boolean(lm.has_audio) }
         : null,
       isMember: members.some(m => m.id === userId),
       isOwner: members.some(m => m.id === userId && m.role === 'owner'),
@@ -323,12 +372,67 @@ function validateImageData(imageData: string | null | undefined): string | null 
   return imageData;
 }
 
-export async function postMessage(discussionId: string, authorId: string, authorName: string, body: string, imageData?: string | null, snapshotOrigin?: string | null): Promise<DiscussionMessage> {
+const MAX_AUDIO_BYTES = 3 * 1024 * 1024; // ~3MB decoded voice note ceiling
+const ALLOWED_AUDIO_MIME = /^audio\/(webm|ogg|mp4|mpeg|mp3|wav|x-wav|x-m4a|aac)/i;
+
+/**
+ * تسجيل صوتي من المتصفح: data URL فقط، بترميز base64، وبسقف حجم يمنع
+ * تحويل قاعدة البيانات إلى مخزن وسائط بلا حدّ.
+ */
+function validateAudioData(audioData: string | null | undefined): string | null {
+  if (audioData == null || audioData === '') return null;
+  if (typeof audioData !== 'string' || !audioData.startsWith('data:')) {
+    throw new Error('التسجيل الصوتي يجب أن يكون بصيغة data URL');
+  }
+  const match = /^data:([^;,]+);base64,(.+)$/s.exec(audioData);
+  if (!match) throw new Error('صيغة التسجيل الصوتي غير صالحة');
+  const [, mime, b64] = match;
+  if (!ALLOWED_AUDIO_MIME.test(mime)) throw new Error('نوع التسجيل غير مدعوم (WEBM/OGG/MP4/WAV فقط)');
+  if (Math.floor((b64.length * 3) / 4) > MAX_AUDIO_BYTES) {
+    throw new Error('التسجيل الصوتي كبير جداً — الحد الأقصى 3MB');
+  }
+  return audioData;
+}
+
+/**
+ * الرد على رسالة: يُحفظ نصّ مُقتبس قصير مع اسم صاحبه لحظة الإرسال، فلا
+ * يتعطّل العرض إن حُذفت الرسالة الأصلية أو لم تُحمَّل ضمن الصفحة الحالية.
+ */
+async function resolveReplyTarget(
+  discussionId: string,
+  replyTo: string | null | undefined,
+): Promise<{ id: string; author: string; snippet: string } | null> {
+  const id = typeof replyTo === 'string' ? replyTo.trim() : '';
+  if (!id) return null;
+  const row = await one<any>(
+    'SELECT id, discussion_id, author_name, body, audio_data, image_data FROM discussion_messages WHERE id = ?',
+    [id],
+  );
+  if (!row || row.discussion_id !== discussionId) {
+    throw new Error('الرسالة المردود عليها غير موجودة في هذه المجموعة');
+  }
+  const snippet = String(row.body || '').trim().slice(0, 180)
+    || (row.audio_data ? '🎤' : row.image_data ? '📷' : '');
+  return { id: row.id, author: row.author_name, snippet };
+}
+
+export async function postMessage(
+  discussionId: string,
+  authorId: string,
+  authorName: string,
+  body: string,
+  imageData?: string | null,
+  snapshotOrigin?: string | null,
+  audioData?: string | null,
+  replyTo?: string | null,
+): Promise<DiscussionMessage> {
   await init();
   const trimmed = (body || '').trim();
   const image = validateImageData(imageData);
-  if (!trimmed && !image) throw new Error('الرسالة مطلوبة (نص أو صورة)');
+  const audio = validateAudioData(audioData);
+  if (!trimmed && !image && !audio) throw new Error('الرسالة مطلوبة (نص أو صورة أو تسجيل صوتي)');
   if (trimmed.length > 4000) throw new Error('الرسالة طويلة جداً (الحد 4000 حرف)');
+  const reply = await resolveReplyTarget(discussionId, replyTo);
   if (!(await isMember(discussionId, authorId))) throw new Error('يجب أن تكون عضواً في المجموعة لإرسال الرسائل');
   // Closed group: only owner & moderators may post (WhatsApp-style announcement mode)
   const discRow = await getDiscussionRow(discussionId);
@@ -340,11 +444,21 @@ export async function postMessage(discussionId: string, authorId: string, author
   // Tag the origin of shared snapshots (dashboard/reports) for per-tab unread badges
   const snapshotSource = image && (snapshotOrigin === 'reports' || snapshotOrigin === 'dashboard') ? snapshotOrigin : null;
   await run(
-    'INSERT INTO discussion_messages (id, discussion_id, author_id, author_name, body, image_data, snapshot_source, created_at) VALUES (?,?,?,?,?,?,?,?)',
-    [id, discussionId, authorId, authorName, trimmed, image, snapshotSource, now]
+    `INSERT INTO discussion_messages
+      (id, discussion_id, author_id, author_name, body, image_data, audio_data, reply_to, reply_author, reply_snippet, snapshot_source, created_at)
+     VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+    [
+      id, discussionId, authorId, authorName, trimmed, image, audio,
+      reply?.id ?? null, reply?.author ?? null, reply?.snippet ?? null,
+      snapshotSource, now,
+    ],
   );
   await touchDiscussion(discussionId);
-  const message: DiscussionMessage = { id, discussionId, authorId, authorName, body: trimmed, imageData: image, createdAt: now };
+  const message: DiscussionMessage = {
+    id, discussionId, authorId, authorName, body: trimmed, imageData: image,
+    audioData: audio, replyTo: reply?.id ?? null, replyAuthor: reply?.author ?? null,
+    replySnippet: reply?.snippet ?? null, createdAt: now,
+  };
   await notify('message', discussionId, message);
   return message;
 }
@@ -360,19 +474,25 @@ export async function listMessages(discussionId: string, userId: string, limit =
   const capped = Math.min(Math.max(limit, 1), 100); // hard cap per request
   const msgs = beforeIso
     ? await rows<any>(`
-        SELECT id, discussion_id, author_id, author_name, body, image_data, snapshot_source, created_at
+        SELECT id, discussion_id, author_id, author_name, body, image_data, audio_data,
+          reply_to, reply_author, reply_snippet, snapshot_source, created_at
         FROM discussion_messages WHERE discussion_id = ? AND created_at < ?
         ORDER BY created_at DESC LIMIT ?
       `, [discussionId, beforeIso, capped])
     : await rows<any>(`
-        SELECT id, discussion_id, author_id, author_name, body, image_data, snapshot_source, created_at
+        SELECT id, discussion_id, author_id, author_name, body, image_data, audio_data,
+          reply_to, reply_author, reply_snippet, snapshot_source, created_at
         FROM discussion_messages WHERE discussion_id = ?
         ORDER BY created_at DESC LIMIT ?
       `, [discussionId, capped]);
   return msgs
     .map(r => ({
       id: r.id, discussionId: r.discussion_id, authorId: r.author_id,
-      authorName: r.author_name, body: r.body, imageData: r.image_data || null, createdAt: r.created_at,
+      authorName: r.author_name, body: r.body, imageData: r.image_data || null,
+      audioData: r.audio_data || null,
+      replyTo: r.reply_to || null, replyAuthor: r.reply_author || null,
+      replySnippet: r.reply_snippet || null,
+      createdAt: r.created_at,
       snapshotSource: r.snapshot_source || null,
     }))
     .reverse();

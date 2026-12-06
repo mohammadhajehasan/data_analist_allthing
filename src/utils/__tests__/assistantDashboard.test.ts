@@ -200,6 +200,33 @@ describe('selectAgentActions + parseAssistantActions', () => {
   });
 });
 
+describe('buildStoryFromAgentReport', () => {
+  it('تحمل القصة أساس البيانات الذي أرفقه الخادم', () => {
+    const dataBaseline = {
+      capturedAt: '2026-01-01T00:00:00.000Z',
+      rowCount: 4,
+      columns: ['Product', 'Revenue'],
+      numeric: [],
+      groups: [],
+    };
+    const story = buildStoryFromAgentReport(
+      { report: { title: 'T', sections: [{ title: 'A', narrative: 'B' }], dataBaseline } },
+      dataset as any,
+      'en',
+    );
+    expect(story?.dataBaseline).toEqual(dataBaseline);
+  });
+
+  it('لا تخترع أساسًا عندما لا يُرفق', () => {
+    const story = buildStoryFromAgentReport(
+      { report: { title: 'T', sections: [{ title: 'A', narrative: 'B' }] } },
+      dataset as any,
+      'en',
+    );
+    expect(story?.dataBaseline).toBeUndefined();
+  });
+});
+
 describe('buildChartSeries', () => {
   it('يجمّع القيم حسب العمود الفعلي لا حسب أول عمود', () => {
     const series = buildChartSeries(dataset.data, 'Product', 'Revenue', 'sum');

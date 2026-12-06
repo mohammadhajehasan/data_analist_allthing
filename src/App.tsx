@@ -5,7 +5,12 @@ import { LoginPage, getStoredToken, clearStoredToken } from './features/auth/Log
 import { Header } from './components/layout/Header';
 import { Sidebar } from './components/layout/Sidebar';
 import { FeatureFlagsModal } from './components/layout/FeatureFlagsModal';
-import { LandingPage } from './features/landing/LandingPage';
+import { readTabFromLocation, tabHref } from './utils/appRoutes';
+import { SAVE_FAILED_EVENT } from './utils/saveFailure';
+
+// Landing is marketing content, not part of the signed-in workspace shell: load it
+// on demand so the entry bundle does not carry it for every login.
+const LandingPage = lazy(() => import('./features/landing/LandingPage').then(m => ({ default: m.LandingPage })));
 
 // ---------------------------------------------------------------------------
 // Code-splitting: feature pages are loaded on demand. The initial tab is
@@ -64,8 +69,64 @@ import { ProjectSnapshotModal } from './components/common/ProjectSnapshotModal';
 import { DataRefreshScheduleModal } from './components/datasets/DataRefreshScheduleModal';
 import { ExplainModelModal } from './components/models/ExplainModelModal';
 
+/** بديل صريح بدل عرض صفحة مدير لغير المدير (الخادم يحمي الـAPI، والواجهة
+ *  كانت تعرض الشاشة ثم تفشل كل طلباتها بـ403). */
+const AccessDenied: React.FC<{ isAr: boolean }> = ({ isAr }) => (
+  <div className="max-w-lg mx-auto mt-16 text-center space-y-3" dir={isAr ? 'rtl' : 'ltr'}>
+    <h2 className="text-lg font-semibold text-[var(--cds-text-01,#f4f4f4)]">
+      {isAr ? 'لا تملك صلاحية لهذا القسم' : 'You do not have access to this section'}
+    </h2>
+    <p className="text-sm text-[var(--cds-text-03,#8d8d8d)]">
+      {isAr
+        ? 'هذه الصفحة مخصّصة لمدير المنصة. اطلب من مديرك ترقية دورك إن كنت تحتاجها.'
+        : 'This page is for platform admins. Ask your admin to elevate your role if you need it.'}
+    </p>
+  </div>
+);
+
 const MainLayout: React.FC = () => {
-  const { activeTab, setActiveTab, language } = useApp();
+  const { activeTab, setActiveTab, language, user, toast } = useApp();
+
+  // سطح واحد لفشل الحفظ الصامت (مجموعات/لوحات/حالة مساحة العمل). الأحداث تأتي
+  // من callbacks لا تصلك إلى toast، ونُخنق التكرار حتى لا تغرق الشاشة.
+  useEffect(() => {
+    let lastShown = 0;
+    const onSaveFailed = (event: Event) => {
+      const detail = (event as CustomEvent).detail || {};
+      const now = Date.now();
+      if (now - lastShown < 8000) return;
+      lastShown = now;
+      const isAr = language === 'ar';
+      toast.error(
+        isAr ? (detail.titleAr || 'تعذّر الحفظ') : (detail.titleEn || 'Save failed'),
+        isAr ? (detail.messageAr || '') : (detail.messageEn || ''),
+      );
+    };
+    window.addEventListener(SAVE_FAILED_EVENT, onSaveFailed);
+    return () => window.removeEventListener(SAVE_FAILED_EVENT, onSaveFailed);
+  }, [language, toast]);
+
+  // عنوان القسم في الرابط: الرجوع/التقدّم والتحديث والمشاركة تعمل الآن.
+  useEffect(() => {
+    const onHashChange = () => {
+      const tab = readTabFromLocation();
+      if (tab) setActiveTab(tab);
+    };
+    window.addEventListener('hashchange', onHashChange);
+    const initial = readTabFromLocation();
+    if (initial && initial !== activeTab) setActiveTab(initial);
+    return () => window.removeEventListener('hashchange', onHashChange);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
+    const target = tabHref(activeTab);
+    if (window.location.hash !== target) {
+      window.history.pushState(null, '', target);
+    }
+    // كل قسم يبدأ من أعلاه بدل منتصف الصفحة السابقة
+    document.getElementById('app-main')?.scrollTo({ top: 0 });
+  }, [activeTab]);
   const [flagsModalOpen, setFlagsModalOpen] = useState(false);
   const [zenOpen, setZenOpen] = useState(false);
 
@@ -152,7 +213,7 @@ const MainLayout: React.FC = () => {
       case 'audit':
         return <AuditPage />;
       case 'admin':
-        return <AdminPage />;
+        return user?.role === 'admin' ? <AdminPage /> : <AccessDenied isAr={language === 'ar'} />;
       case 'models':
         return <ModelConfigPage />;
       case 'guide':
@@ -168,7 +229,7 @@ const MainLayout: React.FC = () => {
       case 'developer':
         return <ContactDeveloperPage />;
       case 'suggestions':
-        return <SuggestionsAdminPage />;
+        return user?.role === 'admin' ? <SuggestionsAdminPage /> : <AccessDenied isAr={language === 'ar'} />;
       default:
         return <LandingPage />;
     }
@@ -185,7 +246,7 @@ const MainLayout: React.FC = () => {
         <Sidebar />
 
         {/* Dynamic View Canvas */}
-        <main className="flex-1 overflow-y-auto p-4 sm:p-6 lg:p-8 bg-[var(--cds-background)] transition-colors duration-150">
+        <main id="app-main" className="flex-1 overflow-y-auto p-4 sm:p-6 lg:p-8 bg-[var(--cds-background)] transition-colors duration-150">
           <div className="max-w-7xl mx-auto">
             <AppErrorBoundary>
               <Suspense fallback={<ViewFallback />}>
@@ -231,7 +292,9 @@ const MainLayout: React.FC = () => {
 
 export default function App() {
   // Auth gate: check any stored session against the server before rendering the app.
-  const [authState, setAuthState] = useState<'checking' | 'guest' | 'authed'>('checking');
+  const [authState, setAuthState] = useState<'checking' | 'guest' | 'authed' | 'error'>('checking');
+  // إعادة محاولة فحص الجلسة بعد خطأ شبكة/خادم عابر (بدل هوية وهمية)
+  const [sessionRetry, setSessionRetry] = useState(0);
   const [authUser, setAuthUser] = useState<{ id: string; email: string; name: string; role: string } | null>(null);
   // Secret invite link (/join/:code) — survives the login flow
   const [pendingInviteCode, setPendingInviteCode] = useState<string | null>(null);
@@ -270,7 +333,8 @@ export default function App() {
     const idleLogout = () => {
       const token = getStoredToken();
       // إبطال الجلسة على الخادم ثم مسح الحالة المحلية — LoginPage يظهر تلقائياً
-      if (token) fetch('/api/auth/logout', { method: 'POST', headers: { Authorization: `Bearer ${token}` } }).catch(() => {});
+      // keepalive حتى يُرسل الطلب لو كان الخمول بسبب إغلاق التبويب
+      if (token) fetch('/api/auth/logout', { method: 'POST', headers: { Authorization: `Bearer ${token}` }, keepalive: true }).catch(() => {});
       captureAnalyticsEvent(ANALYTICS_EVENTS.signOut, { reason: 'idle_timeout' });
       resetAnalytics();
       clearStoredToken();
@@ -287,18 +351,18 @@ export default function App() {
     const onActivity = () => { if (idleMsRef.current) armTimer(idleMsRef.current); };
     for (const evt of IDLE_EVENTS) window.addEventListener(evt, onActivity, { passive: true });
 
-    // المدة الفعالة من الخادم (القيمة التي خزّنها المدير في Turso، أو 5 دقائق افتراضياً)
-    // — لو فشل الجلب نستخدم 5 دقائق (نفس افتراض الخادم).
+    // المدة الفعالة من الخادم (ما خزّنه المدير، أو 30 دقيقة افتراضياً) — نفس
+    // افتراض الخادم. 5 دقائق كانت تقطع العمل أثناء انتظار توليد تقرير.
     let idleMsRef = { current: 0 } as { current: number };
     fetch('/api/auth/idle-config')
-      .then(r => (r.ok ? r.json() : { idleMs: 5 * 60 * 1000 }))
+      .then(r => (r.ok ? r.json() : { idleMs: 30 * 60 * 1000 }))
       .then((d: { idleMs?: number }) => {
         const ms = Number(d?.idleMs);
-        idleMsRef.current = Number.isFinite(ms) && ms >= 10_000 ? ms : 5 * 60 * 1000;
+        idleMsRef.current = Number.isFinite(ms) && ms >= 10_000 ? ms : 30 * 60 * 1000;
         if (!cancelled) armTimer(idleMsRef.current);
       })
       .catch(() => {
-        idleMsRef.current = 5 * 60 * 1000;
+        idleMsRef.current = 30 * 60 * 1000;
         if (!cancelled) armTimer(idleMsRef.current);
       });
 
@@ -319,35 +383,37 @@ export default function App() {
   useEffect(() => {
     const token = getStoredToken();
     if (!token) { setAuthState('guest'); return; }
-    fetch('/api/auth/me', { headers: { Authorization: `Bearer ${token}` } })
+    let cancelled = false;
+    const controller = new AbortController();
+    // بلا مهلة كان فحص الجلسة المعلّق يُبقي شاشة الدوران إلى الأبد
+    const timeout = window.setTimeout(() => controller.abort(), 10_000);
+    setAuthState('checking');
+    fetch('/api/auth/me', { headers: { Authorization: `Bearer ${token}` }, signal: controller.signal })
       .then(async (res) => {
         if (res.status === 401) {
           // الجلسة منتهية/ملغاة فعلاً — امسح الرمز فقط في هذه الحالة
           clearStoredToken();
-          setAuthState('guest');
+          if (!cancelled) setAuthState('guest');
           return;
         }
         if (!res.ok) throw new Error('transient server error');
         const data = await res.json();
+        if (cancelled) return;
         setAuthUser(data.user);
         setAuthState('authed');
       })
       .catch(() => {
-        // خطأ شبكة/خادم عابر (mất الاتصال أثناء إعادة النشر مثلاً) — احتفظ بالجلسة
-        // وأمِل التحقق بدل الخروج القسري، حتى لا يفقد المستخدم ولاسته بلا سبب.
-        setAuthState('authed');
-        setAuthUser({ id: 'pending-session', email: '', name: '', role: 'analyst' });
-        // إعادة المحاولة من الخلف — عند النجاح نستبدل الهوية المؤقتة بالحقيقية
-        fetch('/api/auth/me', { headers: { Authorization: `Bearer ${token}` } })
-          .then(async (res) => {
-            if (res.status === 401) { clearStoredToken(); setAuthUser(null); setAuthState('guest'); return; }
-            if (!res.ok) return; // نستمر بالهوية المؤقتة حتى المحاولة التالية
-            const data = await res.json();
-            setAuthUser(data.user);
-          })
-          .catch(() => {});
-      });
-  }, []);
+        // لا هوية مؤقتة: مستخدم وهمي بلا بريد/دور كان يمرّ إلى كل الواجهة عند
+        // أي انقطاع شبكة. نُظهر حالة خطأ صريحة مع إعادة محاولة.
+        if (!cancelled) setAuthState('error');
+      })
+      .finally(() => window.clearTimeout(timeout));
+    return () => {
+      cancelled = true;
+      controller.abort();
+      window.clearTimeout(timeout);
+    };
+  }, [sessionRetry]);
 
   if (authState === 'checking') {
     return (
@@ -355,6 +421,41 @@ export default function App() {
         <div className="text-center space-y-3">
           <div className="w-8 h-8 mx-auto border-2 border-[var(--cds-interactive-01)] border-t-transparent rounded-full animate-spin" />
           <p className="text-xs text-[var(--cds-text-03,#8d8d8d)]">جاري التحقق من الجلسة...</p>
+        </div>
+      </div>
+    );
+  }
+
+  if (authState === 'error') {
+    // شاشة الحجب قبل تحميل مزوّد التطبيق — نقرأ اللغة المحفوظة مباشرة
+    const isAr = (() => { try { return (localStorage.getItem('carbon_language') || 'ar') === 'ar'; } catch { return true; } })();
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-[var(--cds-background,#161616)] p-6" dir={isAr ? 'rtl' : 'ltr'}>
+        <div role="alert" className="max-w-md w-full text-center space-y-4 bg-[var(--cds-layer-02,#262626)] border border-[var(--cds-border-subtle,#393939)] rounded-xl p-6">
+          <p className="text-sm font-semibold text-[var(--cds-text-01,#f4f4f4)]">
+            {isAr ? 'تعذّر التحقق من جلستك' : 'Could not verify your session'}
+          </p>
+          <p className="text-xs text-[var(--cds-text-03,#8d8d8d)] leading-6">
+            {isAr
+              ? 'الخادم لم يستجب. جلستك لم تُحذف — قد تكون المشكلة في الشبكة أو إعادة نشر الخادم.'
+              : 'The server did not respond. Your session is still saved — this is likely the network or a server restart.'}
+          </p>
+          <div className="flex gap-2 justify-center">
+            <button
+              type="button"
+              onClick={() => setSessionRetry(n => n + 1)}
+              className="px-4 py-2 text-sm font-semibold rounded-lg bg-[var(--cds-interactive-01)] hover:bg-[#0353e9] text-white"
+            >
+              {isAr ? 'إعادة المحاولة' : 'Try again'}
+            </button>
+            <button
+              type="button"
+              onClick={() => { clearStoredToken(); setAuthUser(null); setAuthState('guest'); }}
+              className="px-4 py-2 text-sm rounded-lg border border-[var(--cds-border-subtle,#393939)] text-[var(--cds-text-02,#c6c6c6)]"
+            >
+              {isAr ? 'تسجيل الخروج' : 'Sign out'}
+            </button>
+          </div>
         </div>
       </div>
     );
@@ -400,7 +501,8 @@ export default function App() {
   return (
     <AppProvider authUser={authUser} onLogout={() => {
       const token = getStoredToken();
-      if (token) fetch('/api/auth/logout', { method: 'POST', headers: { Authorization: `Bearer ${token}` } }).catch(() => {});
+      // keepalive حتى يُرسل الطلب لو كان الخمول بسبب إغلاق التبويب
+      if (token) fetch('/api/auth/logout', { method: 'POST', headers: { Authorization: `Bearer ${token}` }, keepalive: true }).catch(() => {});
       captureAnalyticsEvent(ANALYTICS_EVENTS.signOut, { reason: 'user_initiated' });
       resetAnalytics();
       clearStoredToken();

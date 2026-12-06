@@ -8,6 +8,7 @@ import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { Bell, Users, Check, X, UserPlus, Activity } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 import { getStoredToken } from '../../features/auth/LoginPage';
+import { openDiscussionStream } from '../../utils/discussionStream';
 import { DISCUSSIONS_BADGE_EVENT } from './DiscussionsBadge';
 
 interface Notif {
@@ -68,13 +69,17 @@ export const NotificationBell: React.FC = () => {
 
   // Live unread badge via the same SSE stream the discussions page uses
   const sseRetry = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // لا نُبقي استطلاعًا دائمًا مع بث حيّ: الاستطلاع يعمل فقط إن سقط البث.
+  const [streamDown, setStreamDown] = useState(false);
   useEffect(() => {
-    const token = getStoredToken();
-    if (!token) return;
+    if (!getStoredToken()) return;
     let es: EventSource | null = null;
     let closed = false;
-    const connect = () => {
-      es = new EventSource(`/api/discussions/stream?token=${encodeURIComponent(token)}`);
+    const connect = async () => {
+      const created = await openDiscussionStream();
+      if (!created || closed) { created?.close(); return; }
+      es = created;
+      es.addEventListener('connected', () => setStreamDown(false));
       es.addEventListener('notification', (ev: MessageEvent) => {
         try {
           const { unreadCount } = JSON.parse(ev.data);
@@ -89,10 +94,11 @@ export const NotificationBell: React.FC = () => {
       });
       es.onerror = () => {
         es?.close();
-        if (!closed) sseRetry.current = setTimeout(connect, 5000);
+        setStreamDown(true);
+        if (!closed) sseRetry.current = setTimeout(() => { void connect(); }, 5000);
       };
     };
-    connect();
+    void connect();
     return () => {
       closed = true;
       if (sseRetry.current) clearTimeout(sseRetry.current);
@@ -100,12 +106,12 @@ export const NotificationBell: React.FC = () => {
     };
   }, [load]);
 
-  // Safety net while the stream is down: light poll every 30s
-  // (same cadence as the sidebar badge — one tiny request)
+  // Safety net فقط أثناء سقوط البث: استطلاع خفيف كل 30 ثانية.
   useEffect(() => {
+    if (!streamDown) return;
     const id = setInterval(load, 30000);
     return () => clearInterval(id);
-  }, [load]);
+  }, [streamDown, load]);
 
   // Close on outside click
   useEffect(() => {

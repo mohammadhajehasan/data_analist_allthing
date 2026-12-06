@@ -1,5 +1,6 @@
 import express from 'express';
 import helmet from 'helmet';
+import crypto from 'crypto';
 import path from 'path';
 import fs from 'fs';
 import os from 'os';
@@ -46,6 +47,18 @@ import { evaluateGate } from './server/analyst/piiGate';
 import { startAnalystMonitorScheduler } from './server/analyst/monitors';
 import { describeFreshness, loadDatasetSource } from './server/analyst/sources';
 import { shouldCaptureMemory } from './server/analyst/memoryCapture';
+import {
+  asksForReport,
+  hasCreateReportAction,
+  injectChartDataIntoReportBlock,
+  buildReportRetryPrompt,
+  buildDeterministicReport,
+  deterministicReportNotice,
+  wrapReportAction,
+  buildReportBaseline,
+  attachReportBaseline,
+  type ReportLanguage,
+} from './server/analyst/reportFallback';
 import {
   createAlert,
   deleteAlert,
@@ -796,18 +809,22 @@ app.get('/api/health', async (_req, res) => {
     status: 'ok',
     version: '1.0.0',
     db: dbPing,
-    aiEnabled: Boolean(envKey) && !keyIsPlaceholder,
+    // أي مزوّد سحابي مضبوط بمفتاح حقيقي يكفي — كان الحقل يقرأ Gemini وحده
+    // فيعلن «AI غير مُفعّل» رغم تفعيل OpenRouter/DeepSeek/Qwen.
+    aiEnabled: aiProvidersEnabled.length > 0,
     aiProvidersEnabled,
     // aiEnabled يخص المفاتيح السحابية فقط؛ وهذا الحقل يقول هل يوجد محرك محلي جاهز فعلاً
     localAi: {
       ollama: Boolean(localAi?.reachable),
       models: localAi?.models?.slice(0, 20) || [],
     },
-    aiKeyWarning: keyIsPlaceholder
+    aiKeyWarning: keyIsPlaceholder && aiProvidersEnabled.length === 0
       ? 'GEMINI_API_KEY في .env هو مفتاح تجريبي وهمي (placeholder). استبدله بمفتاح حقيقي من https://aistudio.google.com/apikey'
-      : localAi?.reachable
-        ? `لا مفاتيح سحابية مضبوطة — التوليد يعمل محلياً عبر Ollama (${localAi.models.length} نموذج مثبّت).`
-        : (!envKey ? 'GEMINI_API_KEY غير مضبوط في .env ولا يوجد محرك Ollama محلي يعمل.' : undefined),
+      : aiProvidersEnabled.length > 0
+        ? undefined
+        : localAi?.reachable
+          ? `لا مفاتيح سحابية مضبوطة — التوليد يعمل محلياً عبر Ollama (${localAi.models.length} نموذج مثبّت).`
+          : 'لا يوجد أي مزوّد ذكاء مضبوط في .env ولا محرك Ollama محلي يعمل — أضف مفتاح مزوّد أو شغّل Ollama.',
     respanGateway: getGatewayStatus(),
     timestamp: new Date().toISOString(),
   });
@@ -2986,11 +3003,24 @@ Whenever the user asks you to DO something (e.g. generate a report, make a dashb
   "report": {
     "title": "Title of the report",
     "executiveSummary": "Executive summary...",
-    "sections": [ { "title": "Section 1", "narrative": "Detailed narrative", "insights": ["Insight 1", "Insight 2"] } ],
+    "sections": [
+      {
+        "title": "Section 1",
+        "narrative": "Detailed narrative",
+        "insights": ["Insight 1", "Insight 2"],
+        "chartData": [{ "name": "Category A", "value": 120 }],
+        "chartType": "bar",
+        "xAxis": "name",
+        "yAxis": "value"
+      }
+    ],
     "recommendations": ["Rec 1", "Rec 2"]
   }
 }
 \`\`\`
+
+REPORT CHART RULES: every section MUST carry "chartData" computed from the numbers in the computed evidence below — aggregate per category, at most 8 points, each point is {name, value}. Never invent points: when a section has no computed points, send "chartData": [] and say so in its narrative. A report whose sections all have empty chartData is a failed report.
+REPORT NUMBER RULES: every number in the narrative and insights must appear in the computed evidence. Never present a heuristic or generic ratio (e.g. "80/20", "20% of customers") as a measured finding: cite the computed share instead, or drop the claim.
 
 2. Generate a Dashboard:
 \`\`\`json
@@ -3035,23 +3065,35 @@ If you output SQL, also output a NAVIGATE action to "nl2sql".`;
     // نتائجها في تعليمات النظام قبل استدعاء النموذج — فيصبح الجواب مسنَدًا.
     // نُعلن المتغيّر خارج try حتى تبقى الأدلة متاحة في مسار فشل النموذج.
     const copilotUser = await authUserFromReq(req).catch(() => null);
-    // بيانات المصدر: عيّنة الواجهة إن وُجدت، وإلا نقرأ المجموعة من الخادم
-    // بالمعرّف. هذا ما يجعل أدوات المساعد تعمل على بيانات حقيقية لا على وصفها.
-    let sourceRows: Array<Record<string, unknown>> | undefined = Array.isArray(targetDataset?.sampleData)
-      ? (targetDataset.sampleData as Array<Record<string, unknown>>)
-      : undefined;
+    // بيانات المصدر: الصفوف المحفوظة الكاملة أولًا. الواجهة ترسل عيّنة 5 صفوف
+    // فقط، والاعتماد عليها كان يجعل الأدوات تحسب على 5 صفوف بينما التقرير يعلن 48.
+    let sourceRows: Array<Record<string, unknown>> | undefined;
+    let sourceColumns: Array<{ name: string; type?: string }> | undefined =
+      Array.isArray(targetDataset?.columns) ? targetDataset.columns : undefined;
     let sourceName: string | undefined = targetDataset?.name;
     let sourceRowCount: number | undefined = targetDataset?.rowCount;
     let sourceUpdatedAt: string | null = targetDataset?.updatedAt ? String(targetDataset.updatedAt) : null;
-    if (!sourceRows?.length && copilotUser) {
-      const stored = await loadDatasetSource(copilotUser.id, targetDataset?.id ? String(targetDataset.id) : undefined).catch(() => null);
-      if (stored) {
-        sourceRows = stored.rows.slice(0, 500);
+    // صفوف الحساب المحلي (تقرير حتمي/حقن رسوم): الأصلية لا المقنّعة — الصفوف
+    // المرسلة للنموذج تبقى المقنّعة كما هي أدناه، ولا تُستخدم هذه.
+    let computeRows: Array<Record<string, unknown>> = [];
+    if (copilotUser) {
+      const stored = await loadDatasetSource(
+        copilotUser.id,
+        targetDataset?.id ? String(targetDataset.id) : undefined,
+      ).catch(() => null);
+      if (stored?.rows?.length) {
+        sourceRows = stored.rows;
+        computeRows = stored.rows;
+        if (stored.columns?.length) sourceColumns = stored.columns as any;
         sourceName = sourceName || stored.name;
         sourceRowCount = sourceRowCount || stored.rowCount;
         sourceUpdatedAt = stored.updatedAt || sourceUpdatedAt;
       }
     }
+    if (!sourceRows?.length && Array.isArray(targetDataset?.sampleData) && targetDataset.sampleData.length) {
+      sourceRows = targetDataset.sampleData as Array<Record<string, unknown>>;
+    }
+    if (computeRows.length === 0 && sourceRows?.length) computeRows = sourceRows;
     // طزاجة البيانات: تحليل على بيانات قديمة يبدو صحيحًا وهو ليس كذلك.
     const freshness = describeFreshness(sourceUpdatedAt);
     const freshnessNote = freshness.warn
@@ -3069,7 +3111,9 @@ If you output SQL, also output a NAVIGATE action to "nl2sql".`;
     // المقنّعة فقط. الحساب المحلي للشذوذ/الجودة كان يتمّ على الصفوف الخام سابقًا.
     let privacyNote = '';
     if (copilotCtx.rows?.length) {
-      const gate = evaluateGate(copilotCtx.rows, { allowExternalWithPii: false, maxRows: 200 });
+      // سقف الصفوف هنا كان 200 فيُقتطع ما حسبته الأدوات من صفوف محمّلة كاملة؛
+      // 5000 هو سقف قراءة المجموعة نفسه، والصفوف لا تُرسل للنموذج بل تُلخّص.
+      const gate = evaluateGate(copilotCtx.rows, { allowExternalWithPii: false, maxRows: 5000 });
       copilotCtx = { ...copilotCtx, rows: gate.sanitizedRows };
       if (gate.findings.length) {
         privacyNote =
@@ -3176,6 +3220,90 @@ ${formatEvidenceForPrompt(proactiveEvidence)}`;
       const replyText = stripToolRequests(finalText);
       const sqlMatch = replyText.match(/```sql\s*([\s\S]+?)\s*```/i);
 
+      // ── ضمان التقرير عند الطلب الصريح ──
+      // النموذج قد يسأل سؤالًا توضيحيًا أو يَعِد بأداة بدل إخراج CREATE_REPORT.
+      // ثلاث طبقات: حقن نقاط الرسم، إعادة محاولة صريحة واحدة، ثم تقرير حتمي.
+      const reportLanguage: ReportLanguage = language === 'ar' ? 'ar' : 'en';
+      // الصفوف الكاملة المحلية — لا المقنّعة ولا عينة الخمسة — حتى تطابق الأرقام
+      // والتصنيفات ما يراه المستخدم في بياناته.
+      const rowsForReport = computeRows.length > 0
+        ? computeRows
+        : ((copilotCtx.rows || []) as Array<Record<string, unknown>>);
+      let replyForUser = replyText;
+      if (asksForReport(String(message || ''))) {
+        if (hasCreateReportAction(replyForUser)) {
+          const injected = injectChartDataIntoReportBlock(replyForUser, rowsForReport, reportLanguage);
+          replyForUser = injected.text;
+          if (injected.injected > 0) {
+            console.log(`[copilot] injected computed chart points into ${injected.injected} section(s)`);
+          }
+        } else {
+          const retryStarted = Date.now();
+          let retryText = '';
+          try {
+            const retry = await callUniversalAI({
+              provider,
+              model,
+              endpointUrl,
+              apiKey,
+              systemInstruction: enrichedInstruction,
+              prompt: buildReportRetryPrompt({
+                message: String(message || ''),
+                language: reportLanguage,
+                evidence: formatEvidenceForPrompt(evidence),
+                datasetName: sourceName,
+              }),
+              disableFallback: true,
+            });
+            if (retry?.text) {
+              retryText = stripToolRequests(retry.text);
+              modelUsed = retry.modelUsed || modelUsed;
+              isLocal = retry.isLocal ?? isLocal;
+            }
+          } catch (retryError: any) {
+            console.warn('[copilot] report retry failed:', retryError?.message || retryError);
+          }
+          if (retryText && hasCreateReportAction(retryText)) {
+            replyForUser = injectChartDataIntoReportBlock(retryText, rowsForReport, reportLanguage).text;
+            console.log(`[copilot] report produced on explicit retry (${Date.now() - retryStarted}ms)`);
+          } else {
+            // المسار الحتمي: أرقام محسوبة من الصفوف، بلا صياغة نموذج وبلا أرقام مقدّرة.
+            // الأدلة تُعاد على الصفوف الكاملة أيضًا، وإلا خالف رقمُها رسمَها.
+            let reportEvidence = evidence.map((item) => ({ tool: item.tool, title: item.title, summary: item.summary }));
+            try {
+              const rawCtx: CopilotContext = { ...copilotCtx, rows: rowsForReport };
+              const recomputed = runAnalystTools(detectAnalystTools(copilotCtx.message, rawCtx, 3), rawCtx);
+              if (recomputed.length > 0) {
+                reportEvidence = recomputed.map((item) => ({ tool: item.tool, title: item.title, summary: item.summary }));
+              }
+            } catch (evidenceError: any) {
+              console.warn('[copilot] deterministic report evidence recompute skipped:', evidenceError?.message || evidenceError);
+            }
+            const deterministic = buildDeterministicReport({
+              message: String(message || ''),
+              language: reportLanguage,
+              rows: rowsForReport,
+              datasetName: sourceName,
+              datasetRowCount: sourceRowCount,
+              evidence: reportEvidence,
+            });
+            replyForUser = `${deterministicReportNotice(reportLanguage)}\n\n${wrapReportAction(deterministic)}`;
+            console.log('[copilot] deterministic report used after the model missed CREATE_REPORT');
+          }
+        }
+      }
+
+      // لقطة أساس تُحفظ مع التقرير ليصير «حيًّا»: صفحة التقرير تقارن البيانات
+      // الحالية بها بدل «لم يُلتقط أساس… أُنشئ بواسطة المساعد».
+      if (asksForReport(String(message || ''))) {
+        const baseline = buildReportBaseline(rowsForReport, sourceColumns);
+        const withBaseline = attachReportBaseline(replyForUser, baseline);
+        if (withBaseline.attached) {
+          replyForUser = withBaseline.text;
+          console.log('[copilot] attached data baseline to the report');
+        }
+      }
+
       serverAuditLogs.unshift({
         id: `audit-${Date.now()}`,
         action: 'ASSISTANT_CHAT',
@@ -3219,8 +3347,8 @@ ${formatEvidenceForPrompt(proactiveEvidence)}`;
       }
 
       return res.json({
-        reply: replyText,
-        content: replyText,
+        reply: replyForUser,
+        content: replyForUser,
         sqlQuery: sqlMatch ? sqlMatch[1].trim() : undefined,
         sqlSnippet: sqlMatch ? sqlMatch[1].trim() : undefined,
         insights: language === 'ar'
@@ -4212,13 +4340,13 @@ import {
   listContactsForUser, createInvite, revokeInvite, peekInvite, joinViaInvite,
   listInvites, addUserListener, hasOlderMessages, listChatSummaries,
   markDiscussionRead, emitToUser, totalUnreadCount, markAllDiscussionsRead,
-  snapshotUnreadBySource, type DiscussionEvent,
+  snapshotUnreadBySource, ensureDiscussionsSchema, type DiscussionEvent,
 } from './server/discussions';
 import {
   pushNotification, listNotifications, countUnread, markNotificationRead,
   markAllNotificationsRead, sendDiscussionInvite, acceptDiscussionInvite,
   rejectDiscussionInvite, listPendingInvitesFor, listGroupPendingInvites,
-  cancelPendingInvite, resendPendingInvite,
+  cancelPendingInvite, resendPendingInvite, ensureNotificationsSchema,
 } from './server/notifications';
 import {
   submitDeveloperFeedback, listPendingFeedback, listMyPendingFeedback,
@@ -4647,7 +4775,9 @@ app.post('/api/discussions/:id/messages', async (req, res) => {
       req.params.id, user.id, user.name,
       String(req.body?.body || ''),
       req.body?.imageData ?? null,
-      req.body?.snapshotSource ?? null
+      req.body?.snapshotSource ?? null,
+      req.body?.audioData ?? null,
+      req.body?.replyTo ?? null,
     );
     res.json({ message });
   } catch (err: any) {
@@ -4824,7 +4954,15 @@ app.delete('/api/discussions/:id/invites/:code', async (req, res) => {
 app.get('/api/invites/pending', async (req, res) => {
   const user = await authUserFromReq(req);
   if (!user) return res.status(401).json({ error: 'جلسة غير صالحة — سجّل الدخول أولاً' });
-  res.json({ invites: listPendingInvitesFor(user.id) });
+  // كان يُسلّم الوعد إلى res.json بدل انتظاره: الخطأ يصير رفضًا غير معالَج
+  // ويُسقط العملية بدل إرجاع 503. الآن يُنتظر ويُشرح الفشل بوضوح.
+  try {
+    const invites = await listPendingInvitesFor(user.id);
+    res.json({ invites });
+  } catch (error: any) {
+    console.error('[invites] pending list failed:', error?.message || error);
+    res.status(503).json({ error: 'تعذّر تحميل الدعوات المعلّقة الآن — أعد المحاولة بعد لحظات.', invites: [] });
+  }
 });
 
 // Public-ish preview of an invite code (name only — no messages, no members)
@@ -4904,10 +5042,31 @@ app.post('/api/discussions/:id/typing', async (req, res) => {
 
 // Live stream of discussion events for the current user (Server-Sent Events).
 // Auth via query token because EventSource cannot send headers.
-app.get('/api/discussions/stream', async (req, res) => {
-  const token = String(req.query.token || '');
-  const user = await getUserByToken(token);
+// تذاكر SSE قصيرة العمر: توكن الجلسة لا يُوضع في رابط (كان يتسرّب إلى سجلات
+// الوصول وReferer). التذكرة تُطلب بـPOST مع الترويسة، تُستخدم مرة واحدة،
+// وتنتهي خلال 30 ثانية ومرتبطة بالمستخدم الذي أنشأها.
+const sseTickets = new Map<string, { userId: string; expiresAt: number }>();
+const SSE_TICKET_TTL_MS = 30_000;
+
+app.post('/api/discussions/stream-ticket', async (req, res) => {
+  const user = await authUserFromReq(req);
   if (!user) return res.status(401).json({ error: 'جلسة غير صالحة — سجّل الدخول أولاً' });
+  const now = Date.now();
+  for (const [key, entry] of sseTickets) {
+    if (entry.expiresAt <= now) sseTickets.delete(key);
+  }
+  const ticket = crypto.randomBytes(24).toString('base64url');
+  sseTickets.set(ticket, { userId: user.id, expiresAt: now + SSE_TICKET_TTL_MS });
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({ ticket, expiresInMs: SSE_TICKET_TTL_MS });
+});
+
+app.get('/api/discussions/stream', async (req, res) => {
+  const ticket = String(req.query.ticket || '');
+  const entry = sseTickets.get(ticket);
+  if (ticket) sseTickets.delete(ticket); // استخدام واحد حتى لو انتهت صلاحيتها
+  const user = entry && entry.expiresAt > Date.now() ? { id: entry.userId } : null;
+  if (!user) return res.status(401).json({ error: 'تذكرة البث غير صالحة — أعد الاتصال' });
   // Serverless functions buffer responses and cannot hold a stream open;
   // 204 tells EventSource to stop — the UI falls back to its polling loop.
   if (IS_SERVERLESS) return res.status(204).end();
@@ -5129,6 +5288,11 @@ app.get(['/favicon.ico', '/favicon.svg'], (_req, res) => {
 });
 
 async function startServer() {
+  // رفض وعد غير معالَج (مهمة خلفية أو مسار نسيه أحد) لا يجوز أن يُسقط الخادم
+  // كله: يُسجّل ويبقى الخادم يخدم. الأخطاء المتزامنة القاتلة تبقى كما هي.
+  process.on('unhandledRejection', (reason: any) => {
+    console.error('[process] unhandled rejection (server kept alive):', reason?.stack || reason?.message || reason);
+  });
   // ---------------------------------------------------------------------------
   // Respan tracing (opt-in, server-only): records LLM calls as traces in Respan.
   // Active only when RESPAN_API_KEY is set, so dev/CI run exactly as before
@@ -5182,8 +5346,16 @@ app.use((err: any, _req: express.Request, res: express.Response, _next: express.
   });
 });
 
-app.listen(PORT, '0.0.0.0', () => {
+app.listen(PORT, '0.0.0.0', async () => {
     console.log(`AI Analytics Platform server running on http://0.0.0.0:${PORT}`);
+    // المخطط أولًا: المهام المجدولة تستعلم جداول المناقشات/الإشعارات قبل أن
+    // ينشئها أول طلب مستخدم — وهذا ما كان يُسقط العملية برفض غير معالَج.
+    try {
+      await Promise.all([ensureDiscussionsSchema(), ensureNotificationsSchema()]);
+      console.log('[boot] scheduled-job schema ready');
+    } catch (schemaError: any) {
+      console.warn('[boot] scheduled-job schema preflight failed:', schemaError?.message || schemaError);
+    }
     // Hourly sweeper: reminder email + owner notification for email invites
     // still pending after 3 days (runs once per invite, never repeats)
     startEmailInviteReminderScheduler();

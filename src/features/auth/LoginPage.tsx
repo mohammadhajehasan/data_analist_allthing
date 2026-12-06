@@ -168,8 +168,8 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onAuthSuccess }) => {
         codeHint: 'الرمز صالح 10 دقائق — تحقق من مجلد الرسائل غير المرغوبة إن تأخر.',
         confirmCreate: 'تأكيد وإنشاء الحساب', resend: 'إعادة إرسال الرمز', changeEmail: 'تعديل البريد',
         devCodeNote: 'وضع التطوير — الرمز ظاهر هنا للاختبار:',
-        adminHint: <>أول حساب يُسجَّل في النظام يحصل تلقائياً على صلاحية <b className="text-[var(--cds-text-01,#f4f4f4)]">مدير (admin)</b>، والحسابات التالية تنضم كمحللين.</>,
-        local: 'بياناتكم محلية 100%', bcrypt: 'كلمات المرور مشفرة bcrypt',
+
+        local: 'بياناتك محفوظة في حسابك ولا تُنشر للعامة', bcrypt: 'كلمات المرور مشفرة bcrypt',
       }
     : {
         title: 'Smart Data Analytics Platform',
@@ -184,8 +184,8 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onAuthSuccess }) => {
         codeHint: 'The code is valid for 10 minutes — check spam too if it is delayed.',
         confirmCreate: 'Confirm & create account', resend: 'Resend code', changeEmail: 'Change email',
         devCodeNote: 'Dev mode — the code is shown here for testing:',
-        adminHint: <>The first registered account automatically gets <b className="text-[var(--cds-text-01,#f4f4f4)]">admin</b> rights; later accounts join as analysts.</>,
-        local: 'Your data stays 100% local', bcrypt: 'Passwords hashed with bcrypt',
+
+        local: 'Your data stays in your account — never public', bcrypt: 'Passwords hashed with bcrypt',
       };
 
   return (
@@ -295,14 +295,14 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onAuthSuccess }) => {
                 type="text" inputMode="numeric" autoComplete="one-time-code" maxLength={6}
                 value={regCode}
                 onChange={(e) => setRegCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
-                placeholder="••••••" required dir="ltr" autoFocus
+                placeholder="••••••" aria-label={T.verifyTitle} required dir="ltr" autoFocus
                 className={`${inputCls} text-center tracking-[0.5em] text-lg font-mono`}
               />
             </div>
             <p className="text-[11px] text-[var(--cds-text-03,#8d8d8d)]" dir="auto">{T.codeHint}</p>
 
             {error && (
-              <div className="text-xs text-[#ff8389] bg-[#da1e28]/15 border border-[#da1e28]/40 rounded-lg px-3 py-2">
+              <div role="alert" aria-live="assertive" className="text-xs text-[#ff8389] bg-[#da1e28]/15 border border-[#da1e28]/40 rounded-lg px-3 py-2">
                 {error}
               </div>
             )}
@@ -338,7 +338,8 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onAuthSuccess }) => {
                 <UserIcon className="w-4 h-4 absolute top-3 start-3 text-[var(--cds-text-03,#8d8d8d)]" />
                 <input
                   type="text" value={name} onChange={(e) => setName(e.target.value)}
-                  placeholder={T.name} required minLength={2}
+                  placeholder={T.name} aria-label={T.name}
+                  autoComplete="name" required minLength={2}
                   className={inputCls}
                 />
               </div>
@@ -346,17 +347,22 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onAuthSuccess }) => {
             <div className="relative">
               <Mail className="w-4 h-4 absolute top-3 start-3 text-[var(--cds-text-03,#8d8d8d)]" />
               <input
-                type="text" inputMode="email" value={email} onChange={(e) => setEmail(e.target.value)}
-                placeholder={T.email} required dir="ltr"
+                type="email" value={email} onChange={(e) => setEmail(e.target.value)}
+                placeholder={T.email} aria-label={T.email}
+                autoComplete="username" required dir="ltr"
                 className={`${inputCls} text-left`}
               />
             </div>
             <div className="relative">
               <Lock className="w-4 h-4 absolute top-3 start-3 text-[var(--cds-text-03,#8d8d8d)]" />
+              {/* الحد الأدنى للتسجيل فقط؛ فرضه في الدخول كان يمنع المتصفح من
+                  إرسال كلمة مرور قديمة/مستعادة أقصر بلا أي رسالة من التطبيق. */}
               <input
                 type={showPassword ? 'text' : 'password'} value={password}
                 onChange={(e) => setPassword(e.target.value)}
-                placeholder={T.password} required minLength={8} dir="ltr"
+                placeholder={T.password} aria-label={T.password}
+                autoComplete={mode === 'register' ? 'new-password' : 'current-password'}
+                required minLength={mode === 'register' ? 8 : undefined} dir="ltr"
                 className={`${inputCls} text-left pe-10`}
               />
               <button
@@ -418,7 +424,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onAuthSuccess }) => {
             )}
 
             {error && (
-              <div className="text-xs text-[#ff8389] bg-[#da1e28]/15 border border-[#da1e28]/40 rounded-lg px-3 py-2">
+              <div role="alert" aria-live="assertive" className="text-xs text-[#ff8389] bg-[#da1e28]/15 border border-[#da1e28]/40 rounded-lg px-3 py-2">
                 {error}
               </div>
             )}
@@ -433,13 +439,8 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onAuthSuccess }) => {
           </form>
           )}
 
-          {/* First-user admin hint */}
-          {mode === 'register' && (
-            <div className="mt-4 text-[11px] text-[var(--cds-text-03,#8d8d8d)] bg-[var(--cds-layer-02,#161616)] border border-[var(--cds-border-subtle,#393939)] rounded-lg p-3 flex items-start gap-2">
-              <ShieldCheck className="w-4 h-4 text-[#42be65] shrink-0 mt-0.5" />
-              <span>{T.adminHint}</span>
-            </div>
-          )}
+          {/* لا نُعلن للزوار أن أول حساب يصبح مديرًا — كان دعوة صريحة للسباق
+              نحو صلاحية admin على أي نشر جديد. */}
         </div>
 
         <div className="mt-5 flex items-center justify-center gap-4 text-[10px] text-[var(--cds-text-03,#8d8d8d)]">

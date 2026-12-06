@@ -137,6 +137,13 @@ export const JoinGroupPage: React.FC<JoinGroupPageProps> = ({ code, onJoined }) 
               {isAr ? 'سجّل الدخول أولاً ثم افتح الرابط من جديد' : 'Log in first, then open the link again'}
             </p>
           )}
+          {/* كانت صفحة الدعوة طريقًا مسدودًا بلا أي زر للخروج منها */}
+          <a
+            href="/#/discussions"
+            className="inline-block mt-4 text-[11px] text-[var(--cds-text-03,#8d8d8d)] hover:text-[#78a9ff] underline underline-offset-2"
+          >
+            {isAr ? 'العودة إلى المناقشات' : 'Back to discussions'}
+          </a>
         </div>
       </div>
     </div>

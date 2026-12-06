@@ -8,7 +8,7 @@
  */
 import crypto from 'crypto';
 import { rows, one, run, ensureSchema, turso } from './turso';
-import { addMember, getDiscussionRow, isMember, isModerator, emitToUser } from './discussions';
+import { addMember, getDiscussionRow, isMember, isModerator, emitToUser, ensureDiscussionsSchema } from './discussions';
 
 const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS notifications (
@@ -188,9 +188,18 @@ export async function rejectDiscussionInvite(inviteId: string, byUserId: string)
   );
 }
 
+/**
+ * إنشاء مخطط الإشعارات والدعوات قبل أول استعلام — تستدعيه المهام المجدولة
+ * عند الإقلاع، فلا يصطدم أول فحص بجدول غير موجود.
+ */
+export function ensureNotificationsSchema(): Promise<void> {
+  return init();
+}
+
 /** Pending invites received by the user (for the notifications UI). */
 export async function listPendingInvitesFor(userId: string): Promise<PendingInvite[]> {
-  await init();
+  // الاستعلام يربط discussions، فالجدولان لازمان قبل أي قراءة.
+  await Promise.all([init(), ensureDiscussionsSchema()]);
   const rset = await rows<any>(`
     SELECT p.id, p.discussion_id, p.created_at, p.status,
       d.name AS discussion_name,

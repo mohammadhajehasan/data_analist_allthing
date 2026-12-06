@@ -9,25 +9,36 @@ import React, { useState, useEffect, useRef, useCallback } from 'react';
 import {
   MessageSquare, Users, Plus, Send, UserPlus, Crown, Trash2, LogOut,
   Search, X, Loader2, Inbox, ImagePlus, Mail, RefreshCw, Shield, ShieldOff, Bell, BellOff, CheckCheck,
+  Mic, Square, Reply,
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 import { getStoredToken } from '../auth/LoginPage';
 import { InviteLinkModal } from '../../components/discussions/InviteLinkModal';
 import { DISCUSSIONS_BADGE_EVENT } from '../../components/layout/DiscussionsBadge';
+import { openDiscussionStream } from '../../utils/discussionStream';
 
 interface MemberRef { id: string; name: string; role: 'owner' | 'moderator' | 'member' }
 interface Discussion {
   id: string; name: string; topic: string | null;
   createdBy: string; createdAt: string; updatedAt: string;
   members: MemberRef[]; memberCount: number; messageCount: number;
-  lastMessage: { body: string; authorName: string; createdAt: string; imageData: string | null } | null;
+  lastMessage: { body: string; authorName: string; createdAt: string; imageData: string | null; hasAudio?: boolean } | null;
   isMember: boolean; isOwner: boolean; isModerator: boolean; unreadCount: number;
   sendPolicy: 'everyone' | 'moderators_only';
 }
 interface Message {
   id: string; discussionId: string; authorId: string;
   authorName: string; body: string; imageData: string | null; createdAt: string;
+  /** تسجيل صوتي داخل المتصفح (data URL). */
+  audioData?: string | null;
+  /** رد على رسالة محددة: معرّف الأصل + لقطة مقتبسة وقت الإرسال. */
+  replyTo?: string | null;
+  replyAuthor?: string | null;
+  replySnippet?: string | null;
 }
+
+const MAX_VOICE_SECONDS = 120;
+const MAX_VOICE_BYTES = 3 * 1024 * 1024;
 
 const AUTH_TOKEN_KEY = 'carbon_auth_token';
 
@@ -69,6 +80,20 @@ export const DiscussionsPage: React.FC = () => {
   const [loadingMessages, setLoadingMessages] = useState(false);
   const [pendingImage, setPendingImage] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  // ---- تسجيل صوتي (voice note) ----
+  const [pendingAudio, setPendingAudio] = useState<string | null>(null);
+  const [recording, setRecording] = useState(false);
+  const [recordSeconds, setRecordSeconds] = useState(0);
+  const recorderRef = useRef<MediaRecorder | null>(null);
+  const recordChunksRef = useRef<Blob[]>([]);
+  const recordStreamRef = useRef<MediaStream | null>(null);
+  const recordTimerRef = useRef<number | null>(null);
+  const recordCancelledRef = useRef(false);
+
+  // ---- الرد على رسالة (quote) ----
+  const [replyTarget, setReplyTarget] = useState<Message | null>(null);
+  const [flashId, setFlashId] = useState<string | null>(null);
 
   // Create-group modal state
   const [showCreate, setShowCreate] = useState(false);
@@ -380,10 +405,13 @@ export const DiscussionsPage: React.FC = () => {
     let es: EventSource | null = null;
     let closed = false;
 
-    const connect = () => {
-      const token = getStoredToken();
-      if (!token) return;
-      es = new EventSource(`/api/discussions/stream?token=${encodeURIComponent(token)}`);
+    const connect = async () => {
+      if (!getStoredToken()) return;
+      const created = await openDiscussionStream();
+      // قد يكون الأثر أُغلق أثناء انتظار التذكرة
+      if (!created || closed) { created?.close(); return; }
+      es = created;
+      if (!es) return;
 
       es.addEventListener('connected', () => {
         setStreamDown(false);
@@ -408,7 +436,7 @@ export const DiscussionsPage: React.FC = () => {
               ...prev,
               mine: prev.mine.map(g =>
                 g.id === msg.discussionId
-                  ? { ...g, unreadCount: g.unreadCount + 1, lastMessage: { body: msg.body, authorName: msg.authorName, createdAt: msg.createdAt, imageData: msg.imageData } }
+                  ? { ...g, unreadCount: g.unreadCount + 1, lastMessage: { body: msg.body, authorName: msg.authorName, createdAt: msg.createdAt, imageData: msg.imageData, hasAudio: Boolean(msg.audioData) } }
                   : g
               ),
             }));
@@ -483,15 +511,145 @@ export const DiscussionsPage: React.FC = () => {
     };
   }, [streamDown, manualRefresh]);
 
+  /** إيقاف مسارات الميكروفون ومؤقّت التسجيل — يُستدعى في كل مسار إنهاء. */
+  const stopRecordTracks = useCallback(() => {
+    recordStreamRef.current?.getTracks().forEach(track => track.stop());
+    recordStreamRef.current = null;
+    if (recordTimerRef.current !== null) {
+      window.clearInterval(recordTimerRef.current);
+      recordTimerRef.current = null;
+    }
+  }, []);
+
+  const startRecording = async () => {
+    if (recording || sending) return;
+    if (typeof MediaRecorder === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+      toast.warning(
+        isAr ? 'غير مدعوم' : 'Not supported',
+        isAr ? 'هذا المتصفح لا يدعم تسجيل الصوت — جرّب Chrome أو Safari حديثًا.' : 'This browser cannot record audio — try a recent Chrome or Safari.',
+      );
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      // webm/opus أولاً (Chrome/Edge/Firefox)، ثم mp4 (Safari).
+      const preferred = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg;codecs=opus'];
+      const mimeType = preferred.find(type => MediaRecorder.isTypeSupported(type)) || '';
+      const recorder = new MediaRecorder(stream, mimeType ? { mimeType } : undefined);
+      recordChunksRef.current = [];
+      recordCancelledRef.current = false;
+      recorder.ondataavailable = event => {
+        if (event.data?.size) recordChunksRef.current.push(event.data);
+      };
+      recorder.onstop = () => {
+        const cancelled = recordCancelledRef.current;
+        const type = recorder.mimeType || mimeType || 'audio/webm';
+        const blob = new Blob(recordChunksRef.current, { type });
+        recordChunksRef.current = [];
+        recorderRef.current = null;
+        stopRecordTracks();
+        setRecording(false);
+        setRecordSeconds(0);
+        if (cancelled || blob.size === 0) return;
+        if (blob.size > MAX_VOICE_BYTES) {
+          toast.warning(
+            isAr ? 'التسجيل طويل' : 'Recording too large',
+            isAr ? 'الحد الأقصى 3MB — سجّل مقطعًا أقصر ثم أرسله.' : 'Maximum is 3MB — record a shorter clip and send it.',
+          );
+          return;
+        }
+        const reader = new FileReader();
+        reader.onload = () => setPendingAudio(String(reader.result || ''));
+        reader.onerror = () => toast.error(isAr ? 'خطأ' : 'Error', isAr ? 'تعذّر قراءة التسجيل.' : 'Could not read the recording.');
+        reader.readAsDataURL(blob);
+      };
+      recorderRef.current = recorder;
+      recordStreamRef.current = stream;
+      recorder.start();
+      setRecording(true);
+      setRecordSeconds(0);
+      recordTimerRef.current = window.setInterval(() => {
+        setRecordSeconds(prev => {
+          const next = prev + 1;
+          // إيقاف تلقائي عند الحد — لا نترك الميكروفون مفتوحًا سهوًا.
+          if (next >= MAX_VOICE_SECONDS && recorderRef.current?.state === 'recording') {
+            recordCancelledRef.current = false;
+            recorderRef.current.stop();
+          }
+          return next;
+        });
+      }, 1000);
+    } catch (error: any) {
+      recorderRef.current = null;
+      stopRecordTracks();
+      setRecording(false);
+      setRecordSeconds(0);
+      const denied = error?.name === 'NotAllowedError' || error?.name === 'SecurityError';
+      toast.error(
+        isAr ? 'تعذّر بدء التسجيل' : 'Could not start recording',
+        denied
+          ? (isAr ? 'الميكروفون مرفوض — اسمح بالوصول من إعدادات المتصفح ثم أعد المحاولة.' : 'Microphone permission denied — allow access in the browser, then retry.')
+          : (error?.message || (isAr ? 'تعذّر الوصول إلى الميكروفون.' : 'Microphone unavailable.')),
+      );
+    }
+  };
+
+  const stopRecording = (cancel = false) => {
+    const recorder = recorderRef.current;
+    if (!recorder) {
+      stopRecordTracks();
+      setRecording(false);
+      return;
+    }
+    recordCancelledRef.current = cancel;
+    if (recorder.state === 'recording') recorder.stop();
+    else {
+      recorderRef.current = null;
+      stopRecordTracks();
+      setRecording(false);
+    }
+  };
+
+  // لا تترك الميكروفون مفتوحًا عند مغادرة الصفحة أو تغيير المجموعة
+  useEffect(() => () => {
+    recordCancelledRef.current = true;
+    try {
+      if (recorderRef.current?.state === 'recording') recorderRef.current.stop();
+    } catch { /* noop */ }
+    recordStreamRef.current?.getTracks().forEach(track => track.stop());
+    recordStreamRef.current = null;
+    if (recordTimerRef.current !== null) window.clearInterval(recordTimerRef.current);
+  }, []);
+
+  // تبديل المجموعة يلغي ردًّا معلّقًا وتسجيلًا جاهزًا لا يخصّانها
+  useEffect(() => {
+    setReplyTarget(null);
+    setPendingAudio(null);
+  }, [activeId]);
+
+  /** الانتقال إلى الرسالة الأصلية مع وميض تعريفي. */
+  const jumpToMessage = (id: string) => {
+    const el = document.getElementById(`discussion-msg-${id}`);
+    if (!el) return;
+    el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    setFlashId(id);
+    window.setTimeout(() => setFlashId(current => (current === id ? null : current)), 1600);
+  };
+
   const send = async () => {
     const body = draft.trim();
-    if ((!body && !pendingImage) || !activeId) return;
+    if ((!body && !pendingImage && !pendingAudio) || !activeId || recording) return;
     setSending(true);
     try {
       const res = await fetch(`/api/discussions/${activeId}/messages`, {
         method: 'POST',
         headers: { ...authHeaders(), 'Content-Type': 'application/json' },
-        body: JSON.stringify({ body, imageData: pendingImage }),
+        body: JSON.stringify({
+          body,
+          imageData: pendingImage,
+          audioData: pendingAudio,
+          replyTo: replyTarget?.id || null,
+        }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'فشل الإرسال');
@@ -499,6 +657,8 @@ export const DiscussionsPage: React.FC = () => {
       setMessages(prev => (prev.some(m => m.id === data.message.id) ? prev : [...prev, data.message]));
       setDraft('');
       setPendingImage(null);
+      setPendingAudio(null);
+      setReplyTarget(null);
       bumpDiscussionsBadge();
     } catch (err: any) {
       toast.error(isAr ? 'خطأ' : 'Error', err.message);
@@ -774,7 +934,12 @@ export const DiscussionsPage: React.FC = () => {
             <p className="text-[11px] text-[var(--cds-text-03,#8d8d8d)] truncate flex-1">
               {d.lastMessage
                 ? `${d.lastMessage.authorName}: ${
-                    d.lastMessage.body || (d.lastMessage.imageData ? (isAr ? '📷 صورة' : '📷 Photo') : '')
+                    d.lastMessage.body
+                      || (d.lastMessage.imageData
+                        ? (isAr ? '📷 صورة' : '📷 Photo')
+                        : d.lastMessage.hasAudio
+                          ? (isAr ? '🎤 تسجيل صوتي' : '🎤 Voice message')
+                          : '')
                   }`
                 : (d.topic || (isAr ? 'لا رسائل بعد' : 'No messages yet'))}
             </p>
@@ -986,9 +1151,15 @@ export const DiscussionsPage: React.FC = () => {
                 {messages.map(msg => {
                   const isMine = msg.authorId === user.id;
                   return (
-                    <div key={msg.id} className={`flex ${isMine ? 'justify-end' : 'justify-start'}`}>
+                    <div
+                      key={msg.id}
+                      id={`discussion-msg-${msg.id}`}
+                      className={`flex ${isMine ? 'justify-end' : 'justify-start'}`}
+                    >
                       <div
-                        className={`max-w-[75%] px-3.5 py-2.5 rounded-2xl ${
+                        className={`max-w-[75%] px-3.5 py-2.5 rounded-2xl transition-shadow ${
+                          flashId === msg.id ? 'ring-2 ring-[#f1c21b] ring-offset-1 ring-offset-[var(--cds-background)]' : ''
+                        } ${
                           isMine
                             ? 'bg-[var(--cds-interactive-01)] text-white rounded-te-sm'
                             : 'bg-[var(--cds-layer-01,#262626)] text-[var(--cds-text-01,#f4f4f4)] border border-[var(--cds-border-subtle,#393939)] rounded-ts-sm'
@@ -996,6 +1167,41 @@ export const DiscussionsPage: React.FC = () => {
                       >
                         {!isMine && (
                           <p className="text-[10px] font-bold text-[#78a9ff] mb-1">{msg.authorName}</p>
+                        )}
+                        {msg.replyTo && (
+                          <button
+                            type="button"
+                            onClick={() => jumpToMessage(msg.replyTo!)}
+                            title={isAr ? 'الانتقال إلى الرسالة الأصلية' : 'Jump to the original message'}
+                            className={`w-full text-start mb-1.5 px-2 py-1.5 rounded-lg border-s-2 ${
+                              isMine
+                                ? 'bg-white/15 border-white/70'
+                                : 'bg-[#78a9ff]/10 border-[#78a9ff]'
+                            }`}
+                          >
+                            <span className={`block text-[10px] font-bold ${isMine ? 'text-white' : 'text-[#78a9ff]'}`}>
+                              {msg.replyAuthor || '…'}
+                            </span>
+                            <span
+                              className={`block text-[11px] truncate ${isMine ? 'text-white/85' : 'text-[var(--cds-text-02,#c6c6c6)]'}`}
+                              dir="auto"
+                            >
+                              {msg.replySnippet === '🎤'
+                                ? (isAr ? '🎤 رسالة صوتية' : '🎤 Voice message')
+                                : msg.replySnippet === '📷'
+                                  ? (isAr ? '📷 صورة' : '📷 Photo')
+                                  : (msg.replySnippet || '…')}
+                            </span>
+                          </button>
+                        )}
+                        {msg.audioData && (
+                          <audio
+                            controls
+                            preload="metadata"
+                            src={msg.audioData}
+                            controlsList="nodownload"
+                            className="w-64 max-w-full h-10 mb-1.5"
+                          />
                         )}
                         {msg.imageData && (
                           <img
@@ -1010,9 +1216,20 @@ export const DiscussionsPage: React.FC = () => {
                         {msg.body && (
                           <p className="text-xs leading-relaxed whitespace-pre-wrap break-words">{msg.body}</p>
                         )}
-                        <p className={`text-[9px] mt-1 text-end ${isMine ? 'text-white/60' : 'text-[var(--cds-text-03,#8d8d8d)]'}`}>
-                          {timeAgo(msg.createdAt, isAr)}
-                        </p>
+                        <div className={`flex items-center justify-end gap-1 mt-1 ${isMine ? 'text-white/60' : 'text-[var(--cds-text-03,#8d8d8d)]'}`}>
+                          <button
+                            type="button"
+                            onClick={() => setReplyTarget(msg)}
+                            title={isAr ? 'الرد على هذه الرسالة' : 'Reply to this message'}
+                            aria-label={isAr ? 'الرد على هذه الرسالة' : 'Reply to this message'}
+                            className={`p-1 rounded-md transition-colors ${
+                              isMine ? 'hover:bg-white/20' : 'hover:bg-[var(--cds-layer-02,#161616)] text-[var(--cds-text-03,#8d8d8d)] hover:text-[#78a9ff]'
+                            }`}
+                          >
+                            <Reply className="w-3.5 h-3.5 rtl:-scale-x-100" />
+                          </button>
+                          <span className="text-[9px]">{timeAgo(msg.createdAt, isAr)}</span>
+                        </div>
                       </div>
                     </div>
                   );
@@ -1066,6 +1283,46 @@ export const DiscussionsPage: React.FC = () => {
                       </span>
                     </div>
                   )}
+                  {replyTarget && (
+                    <div className="mb-2 flex items-start gap-2 px-2 py-1.5 rounded-lg bg-[#78a9ff]/10 border-s-2 border-[#78a9ff]">
+                      <Reply className="w-3.5 h-3.5 text-[#78a9ff] mt-0.5 shrink-0 rtl:-scale-x-100" />
+                      <div className="min-w-0 flex-1">
+                        <p className="text-[10px] font-bold text-[#78a9ff]">{replyTarget.authorName}</p>
+                        <p className="text-[11px] text-[var(--cds-text-02,#c6c6c6)] truncate" dir="auto">
+                          {replyTarget.body
+                            || (replyTarget.audioData
+                              ? (isAr ? '🎤 رسالة صوتية' : '🎤 Voice message')
+                              : (isAr ? '📷 صورة' : '📷 Photo'))}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setReplyTarget(null)}
+                        title={isAr ? 'إلغاء الرد' : 'Cancel reply'}
+                        aria-label={isAr ? 'إلغاء الرد' : 'Cancel reply'}
+                        className="text-[var(--cds-text-03,#8d8d8d)] hover:text-[#ff8389] shrink-0"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  )}
+                  {pendingAudio && (
+                    <div className="mb-2 flex items-center gap-2 px-2 py-1.5 rounded-lg bg-[var(--cds-layer-02,#161616)] border border-[var(--cds-border-subtle,#393939)]">
+                      <audio controls src={pendingAudio} preload="metadata" className="h-9 max-w-[240px] flex-1" controlsList="nodownload" />
+                      <button
+                        type="button"
+                        onClick={() => setPendingAudio(null)}
+                        title={isAr ? 'حذف التسجيل' : 'Discard recording'}
+                        aria-label={isAr ? 'حذف التسجيل' : 'Discard recording'}
+                        className="w-6 h-6 shrink-0 rounded-full bg-[#da1e28] text-white flex items-center justify-center"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                      <span className="text-[10px] text-[var(--cds-text-03,#8d8d8d)] shrink-0 hidden sm:inline">
+                        {isAr ? 'اضغط إرسال لإرسال التسجيل' : 'Press send to deliver the voice note'}
+                      </span>
+                    </div>
+                  )}
                   <div className="flex items-end gap-2">
                     <input
                       ref={fileInputRef}
@@ -1081,21 +1338,65 @@ export const DiscussionsPage: React.FC = () => {
                     >
                       <ImagePlus className="w-4 h-4" />
                     </button>
-                    <textarea
-                      value={draft}
-                      onChange={e => { setDraft(e.target.value); signalTyping(); }}
-                      onKeyDown={e => {
-                        if (e.key === 'Enter' && !e.shiftKey) {
-                          e.preventDefault();
-                          send();
-                        }
-                      }}
-                      rows={1}
-                      placeholder={isAr ? 'اكتب رسالة...' : 'Type a message...'}
-                      className="flex-1 resize-none max-h-32 px-3 py-2.5 text-xs bg-[var(--cds-layer-02,#161616)] text-[var(--cds-text-01,#f4f4f4)] border border-[var(--cds-border-subtle,#393939)] rounded-lg focus:border-[var(--cds-interactive-01)] focus:outline-hidden"
-                    />
+                    {recording ? (
+                      <div className="flex-1 flex items-center gap-2 px-3 py-2.5 bg-[#fa4d56]/10 border border-[#fa4d56]/50 rounded-lg" aria-live="polite">
+                        <span className="w-2 h-2 rounded-full bg-[#fa4d56] animate-pulse shrink-0" />
+                        <span className="font-mono text-xs text-[var(--cds-text-01,#f4f4f4)] shrink-0" dir="ltr">
+                          {String(Math.floor(recordSeconds / 60)).padStart(2, '0')}:{String(recordSeconds % 60).padStart(2, '0')}
+                        </span>
+                        <span className="text-[11px] text-[var(--cds-text-02,#c6c6c6)] truncate">
+                          {isAr ? 'جاري التسجيل… اضغط الإيقاف للإنهاء' : 'Recording… press stop to finish'}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => stopRecording(true)}
+                          title={isAr ? 'إلغاء التسجيل' : 'Cancel recording'}
+                          aria-label={isAr ? 'إلغاء التسجيل' : 'Cancel recording'}
+                          className="ms-auto w-8 h-8 shrink-0 rounded-full flex items-center justify-center text-[#ff8389] hover:bg-[#da1e28]/20"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => stopRecording(false)}
+                          title={isAr ? 'إيقاف وإرسال' : 'Stop & send'}
+                          aria-label={isAr ? 'إيقاف وإرسال' : 'Stop & send'}
+                          className="w-8 h-8 shrink-0 rounded-full bg-[#fa4d56] text-white flex items-center justify-center"
+                        >
+                          <Square className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    ) : (
+                      <textarea
+                        value={draft}
+                        onChange={e => { setDraft(e.target.value); signalTyping(); }}
+                        onKeyDown={e => {
+                          if (e.key === 'Enter' && !e.shiftKey) {
+                            e.preventDefault();
+                            send();
+                          }
+                        }}
+                        rows={1}
+                        placeholder={isAr ? 'اكتب رسالة...' : 'Type a message...'}
+                        className="flex-1 resize-none max-h-32 px-3 py-2.5 text-xs bg-[var(--cds-layer-02,#161616)] text-[var(--cds-text-01,#f4f4f4)] border border-[var(--cds-border-subtle,#393939)] rounded-lg focus:border-[var(--cds-interactive-01)] focus:outline-hidden"
+                      />
+                    )}
                     <button
-                      onClick={send} disabled={(!draft.trim() && !pendingImage) || sending}
+                      type="button"
+                      onClick={() => (recording ? stopRecording(false) : startRecording())}
+                      disabled={sending}
+                      title={recording ? (isAr ? 'إيقاف التسجيل وإرفاقه' : 'Stop recording and attach it') : (isAr ? 'تسجيل رسالة صوتية' : 'Record a voice message')}
+                      aria-label={recording ? (isAr ? 'إيقاف التسجيل' : 'Stop recording') : (isAr ? 'تسجيل رسالة صوتية' : 'Record a voice message')}
+                      className={`w-9 h-9 shrink-0 rounded-full flex items-center justify-center border transition-colors ${
+                        recording
+                          ? 'bg-[#fa4d56] text-white border-[#fa4d56]'
+                          : 'text-[var(--cds-text-02,#c6c6c6)] hover:text-[#fa4d56] hover:bg-[var(--cds-layer-02,#161616)] border-[var(--cds-border-subtle,#393939)]'
+                      }`}
+                    >
+                      {recording ? <Square className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
+                    </button>
+                    <button
+                      onClick={send} disabled={(!draft.trim() && !pendingImage && !pendingAudio) || sending || recording}
                       className="w-10 h-10 shrink-0 rounded-full bg-[var(--cds-interactive-01)] hover:bg-[#0353e9] disabled:opacity-50 text-white flex items-center justify-center transition-colors"
                       aria-label={isAr ? 'إرسال' : 'Send'}
                     >

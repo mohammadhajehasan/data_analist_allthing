@@ -29,7 +29,9 @@ export async function getSessionIdleMsStored(): Promise<number> {
   const envMs = parseInt(process.env.SESSION_IDLE_MS || '', 10);
   if (Number.isFinite(envMs) && envMs > 0) return envMs; // أولوية الضبط القسري
   if (idleMsCache && Date.now() - idleMsCache.at < 30_000) return idleMsCache.ms;
-  let ms = 5 * 60 * 1000;
+  // 30 دقيقة: توليد تقرير واحد قد يستغرق دقائق، وفصل الجلسة أثناء انتظار
+  // النتيجة كان يُفقد العمل. حماية الخادم تبقى قائمة على نفس المدة.
+  let ms = 30 * 60 * 1000;
   try {
     const stored = parseInt(await getSetting(APP_SETTING_KEYS.SESSION_IDLE_MS, ''), 10);
     if (Number.isFinite(stored) && stored >= 60_000) ms = stored; // أدنى سقف: دقيقة واحدة

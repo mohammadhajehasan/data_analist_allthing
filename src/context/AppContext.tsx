@@ -31,7 +31,9 @@ import {
 import { generateProfile } from '../data/datasetProfiling';
 import { translations, Language } from '../i18n/translations';
 import { checkOllamaEngineHealth } from '../services/aiService';
-import { aiAuthHeaders } from '../utils/aiAccessGuard';
+import { aiAuthHeaders, fetchServerAiProviders } from '../utils/aiAccessGuard';
+import { readTabFromLocation } from '../utils/appRoutes';
+import { reportSaveFailure } from '../utils/saveFailure';
 
 export type ToastMethods = {
   (options: { title: string; description?: string; message?: string; variant?: 'success' | 'error' | 'warning' | 'info'; type?: 'success' | 'error' | 'warning' | 'info'; duration?: number }): string;
@@ -336,7 +338,8 @@ export const AppProvider: React.FC<{
   onLogout?: () => void;
 }> = ({ children, authUser, onLogout }) => {
   const [language, setLanguageState] = useState<Language>(getInitialLanguage);
-  const [activeTab, setActiveTab] = useState<string>('landing');
+  // التبويب المطلوب من الرابط إن وُجد، وإلا مساحة العمل بدل شاشة التسويق
+  const [activeTab, setActiveTab] = useState<string>(() => readTabFromLocation() || 'datasets');
 
   // External navigation request (e.g. after accepting a group invite link)
   useEffect(() => {
@@ -395,6 +398,11 @@ export const AppProvider: React.FC<{
   // لا مجموعات بيانات تجريبية: تبدأ فارغة ويضيفها المستخدم عبر الاستيراد
   const [datasets, setDatasets] = useState<Dataset[]>([]);
   const [activeDatasetId, setActiveDatasetId] = useState<string>('');
+  // تذكّر المجموعة النشطة لكل حساب حتى لا تبدأ كل زيارة من الصفر
+  useEffect(() => {
+    if (!authUser?.id || !activeDatasetId) return;
+    try { localStorage.setItem(`carbon_active_dataset:${authUser.id}`, activeDatasetId); } catch { /* ignore quota */ }
+  }, [activeDatasetId, authUser?.id]);
 
   // ----------------------------------------------------
   // Server-side persistence (تحميل عند كل دخول + حفظ أحادي الاتجاه)
@@ -433,8 +441,20 @@ export const AppProvider: React.FC<{
       xhr.upload.onprogress = (e) => {
         if (e.lengthComputable) announce(0.35 + 0.6 * (e.loaded / e.total));
       };
-      xhr.onload = () => announce(1);
-      xhr.onerror = () => announce(-1);
+      const fail = () => {
+        announce(-1);
+        reportSaveFailure({
+          titleAr: 'لم تُحفظ مجموعة البيانات',
+          titleEn: 'Dataset was not saved',
+          messageAr: 'المجموعة موجودة في هذه الجلسة فقط. تحقّق من الاتصال وأعد المحاولة قبل إغلاق الصفحة.',
+          messageEn: 'It exists only in this session. Check the connection and retry before closing the page.',
+        });
+      };
+      xhr.onload = () => {
+        if (xhr.status >= 400) fail();
+        else announce(1);
+      };
+      xhr.onerror = fail;
       xhr.send(body);
     } catch { /* الاستمرارية تحسين — لا تُعطّل الواجهة أبداً */ }
   }, [authHeaders]);
@@ -447,7 +467,14 @@ export const AppProvider: React.FC<{
         method: 'DELETE',
         headers: authHeaders(),
         keepalive: true,
-      }).catch(() => {});
+      }).then(res => {
+        if (!res.ok) throw new Error(`delete ${res.status}`);
+      }).catch(() => reportSaveFailure({
+        titleAr: 'تعذّر حذف المجموعة من الخادم',
+        titleEn: 'Dataset delete did not reach the server',
+        messageAr: 'ستعود المجموعة بعد التحديث — أعد المحاولة.',
+        messageEn: 'The dataset will reappear after a refresh — please retry.',
+      }));
     } catch { /* noop */ }
   }, [authHeaders]);
 
@@ -526,7 +553,14 @@ export const AppProvider: React.FC<{
         headers: { 'Content-Type': 'application/json', ...authHeaders() },
         body: JSON.stringify({ kind, value }),
         keepalive: true,
-      }).catch(() => {});
+      }).then(res => {
+        if (!res.ok) throw new Error(`workspace state ${res.status}`);
+      }).catch(() => reportSaveFailure({
+        titleAr: 'تعذّر حفظ التغييرات على الخادم',
+        titleEn: 'Changes were not saved to the server',
+        messageAr: 'التغييرات ظاهرة هنا لكنها لم تصل الخادم — أعد المحاولة قبل التحديث.',
+        messageEn: 'The change is visible here but never reached the server — retry before refreshing.',
+      }));
     } catch { /* noop */ }
   }, [authHeaders]);
 
@@ -550,9 +584,17 @@ export const AppProvider: React.FC<{
       }
     } catch {}
 
+    // فشل أي جلب يعني أن المزامنة الصادرة قد تمسح بيانات الخادم بقائمة فارغة:
+    // نُبقي workspaceLoadedRef=false ونُخبر المستخدم بدل الحفظ الصامت الفاشل.
+    let failedLoads = 0;
+    const noteLoadFailure = (what: string) => {
+      failedLoads += 1;
+      console.warn('[workspace] failed to load', what);
+    };
+
     // 1) المجموعات (دمج آمن لا يفقد ما أُضيف محلياً قبل اكتمال الجلب)
-    fetch('/api/datasets', { headers: authHeaders() })
-      .then(res => (res.ok ? res.json() : { datasets: [] }))
+    const datasetsPromise = fetch('/api/datasets', { headers: authHeaders() })
+      .then(res => { if (!res.ok) throw new Error(`datasets ${res.status}`); return res.json(); })
       .then((resp: { datasets?: Dataset[] }) => {
         const serverRows = Array.isArray(resp?.datasets) ? resp.datasets : [];
         if (serverRows.length === 0) return;
@@ -576,15 +618,18 @@ export const AppProvider: React.FC<{
           for (const row of normalized) byId.set(row.id, row);
           return Array.from(byId.values());
         });
-        // أول مجموعة تعود من الخادم تصبح النشطة تلقائياً إذا لم تُعين واحدة بعد
-        setActiveDatasetId(prev => prev || serverRows[0]?.id || '');
+        // المجموعة النشطة: ما اختاره المستخدم آخر مرة لهذا الحساب، وإلا الأولى.
+        const remembered = (() => {
+          try { return localStorage.getItem(`carbon_active_dataset:${authUser.id}`) || ''; } catch { return ''; }
+        })();
+        setActiveDatasetId(prev => prev || (remembered && normalized.some(d => d.id === remembered) ? remembered : serverRows[0]?.id || ''));
       })
-      .catch(() => { /* تعذر الجلب — الواجهة تعمل محلياً كالمعتاد */ });
+      .catch(() => noteLoadFailure('datasets'));
 
     // 2) اللوحات (استبدال كامل بمحتوى الحساب) + ترحيل بيانات localStorage القديمة لمرة واحدة
     const legacyRows = takeLegacyDashboardsForMigration();
-    fetch('/api/dashboards', { headers: authHeaders() })
-      .then(res => (res.ok ? res.json() : { dashboards: [] }))
+    const dashboardsPromise = fetch('/api/dashboards', { headers: authHeaders() })
+      .then(res => { if (!res.ok) throw new Error(`dashboards ${res.status}`); return res.json(); })
       .then((resp: { dashboards?: Dashboard[] }) => {
         const serverRows = Array.isArray(resp?.dashboards) ? resp.dashboards : [];
         if (legacyRows.length > 0 && serverRows.length === 0) {
@@ -601,6 +646,7 @@ export const AppProvider: React.FC<{
         setActiveDashboardId(finalRows[0]?.id || '');
       })
       .catch(() => {
+        noteLoadFailure('dashboards');
         // تعذر الجلب — نعرض البيانات القديمة المرحّلة إن وُجدت حتى لا يفقد المستخدم عمله
         if (legacyRows.length > 0) {
           setDashboards(legacyRows);
@@ -609,10 +655,10 @@ export const AppProvider: React.FC<{
       });
 
     // 3) حالة مساحة العمل: تقارير / قصص البيانات / جداول التحديث التلقائي
-    Promise.all(
+    const statePromise = Promise.all(
       (['reports', 'data_stories', 'scheduled_refreshes'] as const).map(kind =>
         fetch(`/api/workspace/state?kind=${kind}`, { headers: authHeaders() })
-          .then(res => (res.ok ? res.json() : { value: null }))
+          .then(res => { if (!res.ok) throw new Error(`${kind} ${res.status}`); return res.json(); })
           .then((resp: { value?: any }) => {
             if (kind === 'reports' && Array.isArray(resp?.value)) { setReports(resp.value); return; }
             if (kind === 'data_stories' && Array.isArray(resp?.value)) { setDataStories(resp.value); return; }
@@ -630,9 +676,23 @@ export const AppProvider: React.FC<{
               }
             }
           })
-          .catch(() => {})
+          .catch(() => noteLoadFailure(kind))
       )
-    ).finally(() => { workspaceLoadedRef.current = true; });
+    );
+
+    Promise.all([datasetsPromise, dashboardsPromise, statePromise]).then(() => {
+      if (failedLoads === 0) {
+        workspaceLoadedRef.current = true;
+        return;
+      }
+      workspaceLoadedRef.current = false;
+      toast.error(
+        language === 'ar' ? 'تعذّر تحميل مساحة العمل' : 'Workspace failed to load',
+        language === 'ar'
+          ? 'لن تُحفظ التغييرات حتى يعود الاتصال — أعد تحميل الصفحة للمحاولة مرة أخرى.'
+          : 'Changes will not be saved until the connection returns — reload the page to retry.'
+      );
+    });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [authUser?.id]);
 
@@ -651,6 +711,11 @@ export const AppProvider: React.FC<{
   const [activeDashboardId, setActiveDashboardId] = useState<string>('');
   const [reports, setReports] = useState<Report[]>([]);
   const [dataStories, setDataStories] = useState<DataStory[]>([]);
+  // مراجع حيّة تُستخدم في الحفظ خارج مُحدِّث الحالة (انظر saveReport/saveDataStory)
+  const reportsRef = useRef<Report[]>([]);
+  const dataStoriesRef = useRef<DataStory[]>([]);
+  useEffect(() => { reportsRef.current = reports; }, [reports]);
+  useEffect(() => { dataStoriesRef.current = dataStories; }, [dataStories]);
   const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>([]);
   const [featureFlags, setFeatureFlags] = useState<FeatureFlags>(DEFAULT_FLAGS);
   const [modelingResult, setModelingResult] = useState<any | null>(null);
@@ -1809,34 +1874,24 @@ const refreshOllamaModels = async (): Promise<string[]> => {
     setActiveSessionId(newId);
   };
 
+  // إرسال المزامنة خارج مُحدِّث الحالة: React (في StrictMode) يستدعي المحدّث
+  // مرتين فيُرسل الطلب مرتين ويمكن أن يعيد حالة أقدم فوق أحدث.
   const saveReport = (report: Report) => {
-    setReports(prev => {
-      const idx = prev.findIndex(r => r.id === report.id);
-      if (idx >= 0) {
-        const copy = [...prev];
-        copy[idx] = report;
-        syncStateToServer('reports', copy);
-        return copy;
-      }
-      const next = [report, ...prev];
-      syncStateToServer('reports', next);
-      return next;
-    });
+    const prev = reportsRef.current;
+    const idx = prev.findIndex(r => r.id === report.id);
+    const next = idx >= 0 ? prev.map((r, i) => (i === idx ? report : r)) : [report, ...prev];
+    reportsRef.current = next;
+    setReports(next);
+    syncStateToServer('reports', next);
   };
 
   const saveDataStory = (story: DataStory) => {
-    setDataStories(prev => {
-      const idx = prev.findIndex(s => s.id === story.id);
-      let next: DataStory[];
-      if (idx >= 0) {
-        next = [...prev];
-        next[idx] = story;
-      } else {
-        next = [story, ...prev];
-      }
-      syncStateToServer('data_stories', next);
-      return next;
-    });
+    const prev = dataStoriesRef.current;
+    const idx = prev.findIndex(s => s.id === story.id);
+    const next = idx >= 0 ? prev.map((s, i) => (i === idx ? story : s)) : [story, ...prev];
+    dataStoriesRef.current = next;
+    setDataStories(next);
+    syncStateToServer('data_stories', next);
   };
 
   const addAuditLog = (entry: Omit<AuditLogEntry, 'id' | 'timestamp'>) => {
@@ -1928,7 +1983,7 @@ const refreshOllamaModels = async (): Promise<string[]> => {
     }
 
     let cancelled = false;
-    import('../utils/aiAccessGuard').then(({ fetchServerAiProviders }) => fetchServerAiProviders()).then(serverProviders => {
+    fetchServerAiProviders().then(serverProviders => {
       if (cancelled || autoLocalFallbackRef.current) return;
       if (serverProviders.includes(aiSettings.activeProvider)) {
         autoLocalFallbackRef.current = true;

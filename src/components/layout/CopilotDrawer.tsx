@@ -95,8 +95,11 @@ export const CopilotDrawer: React.FC = () => {
         return;
       }
 
+      const controller = new AbortController();
+      const requestTimeout = window.setTimeout(() => controller.abort(), 240_000);
       const res = await fetch('/api/assistant/chat', {
         method: 'POST',
+        signal: controller.signal,
         headers: { 'Content-Type': 'application/json', ...aiAuthHeaders() },
         body: JSON.stringify({
           message: text,
@@ -106,6 +109,7 @@ export const CopilotDrawer: React.FC = () => {
           endpointUrl: activeProviderConf.endpointUrl,
           apiKey: activeProviderConf.apiKey,
           datasetContext: targetDataset ? {
+            id: targetDataset.id,
             name: targetDataset.name,
             rowCount: targetDataset.rowCount,
             columns: targetDataset.columns,
@@ -125,15 +129,20 @@ export const CopilotDrawer: React.FC = () => {
         }),
       });
 
-      const data = await res.json();
+      window.clearTimeout(requestTimeout);
+      const data = await res.json().catch(() => null) as any;
 
-      if (!res.ok) {
-        const errMsg = typeof data?.error === 'string' ? data.error : (isAr ? 'فشل في الرد على استفسارك' : 'AI Assistant request failed');
+      if (!res.ok || !data) {
+        const errMsg = data?.error?.message
+          || (typeof data?.error === 'string' ? data.error : null)
+          || (isAr ? `فشل الرد على استفسارك (HTTP ${res.status})` : `Assistant request failed (HTTP ${res.status})`);
         const assistantMsg: ChatMessage = {
           id: `msg-${Date.now() + 1}`,
           sender: 'assistant',
           content: errMsg,
           timestamp: new Date().toISOString(),
+          // أدلة المحلل محسوبة على البيانات حتى لو فشل صياغة الرد — لا نُضيّعها
+          analystEvidence: Array.isArray(data?.analyst?.evidence) ? data.analyst.evidence : undefined,
         };
         addChatMessage(activeChatSession.id, assistantMsg);
         return;
@@ -209,29 +218,27 @@ export const CopilotDrawer: React.FC = () => {
         }
 
         if (selection.navigateTab) {
-          const tab = selection.navigateTab;
-          setTimeout(() => {
-            setActiveTab(tab as any);
-          }, 1500);
+          setActiveTab(selection.navigateTab);
         }
       }
 
-    } catch (err) {
+    } catch (err: any) {
       console.error('Error in chat assistant:', err);
-      const fallbackMsg: ChatMessage = {
+      const aborted = err?.name === 'AbortError';
+      const detail = typeof err?.message === 'string' && err.message !== 'Failed to fetch' ? err.message : null;
+      // لا رد ملفّق: الفشل يُعلن صراحة بدل "تم فحص العلاقات الإحصائية".
+      addChatMessage(activeChatSession.id, {
         id: `msg-${Date.now() + 1}`,
         sender: 'assistant',
         content: isAr
-          ? (targetDataset
-              ? `بناءً على مجموعة البيانات النشطة (${targetDataset.name})، تم فحص العلاقات الإحصائية للأعمدة واستخراج النتائج.`
-              : 'أهلاً بك! يمكنك سؤالي عن البيانات أو تحليلات المنصة.')
-          : (targetDataset
-              ? `Based on active dataset (${targetDataset.name}), relevant trends and distribution statistics have been computed.`
-              : 'Welcome! You can ask questions about analytics or explore the dashboard.'),
+          ? (aborted
+              ? 'استغرق الطلب وقتًا طويلًا فأُلغي. لم يُحلَّل أي شيء — أعد المحاولة أو اختر مزوّدًا آخر.'
+              : `تعذّر إكمال الطلب${detail ? ` (${detail})` : ''}. لم يُنشأ تحليل. تحقق من الاتصال أو المزوّد ثم أعد المحاولة.`)
+          : (aborted
+              ? 'The request timed out and was cancelled. Nothing was analysed — retry or pick another provider.'
+              : `The request could not be completed${detail ? ` (${detail})` : ''}. No analysis was produced. Check the connection or provider and retry.`),
         timestamp: new Date().toISOString(),
-        sqlSnippet: targetDataset ? `SELECT * FROM ${targetDataset.name.replace(/\s+/g, '_').toLowerCase()} LIMIT 10;` : undefined,
-      };
-      addChatMessage(activeChatSession.id, fallbackMsg);
+      });
     } finally {
       setIsThinking(false);
     }

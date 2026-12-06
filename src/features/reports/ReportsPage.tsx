@@ -1,10 +1,11 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { useApp } from '../../context/AppContext';
 import ActiveAiBadge from '../../components/ai/ActiveAiBadge';
-import { DataStory, DataStoryChapter } from '../../types';
+import { DataStory, DataStoryChapter, WidgetConfig } from '../../types';
 import { aiAuthHeaders } from '../../utils/aiAccessGuard';
 import { useActiveDatasetRows } from '../../hooks/useActiveDatasetRows';
 import { buildReportHtml, downloadReportFile, reportFileBase } from '../../utils/reportExport';
+import { buildChapterChartFromWidget, importableChartWidgets } from '../../utils/dashboardChartImport';
 import { verifyStoryNumbers } from '../../utils/reportGrounding';
 import { buildStoryBaseline, diffStoryBaseline, withStoryBaseline } from '../../utils/reportLiveDiff';
 import { applyBestVoice } from '../../services/bestVoice';
@@ -117,6 +118,7 @@ export const ReportsPage: React.FC = () => {
     user,
     workspace,
     dataStories,
+    dashboards,
     saveDataStory,
     loadDatasetRows,
     language,
@@ -588,6 +590,61 @@ ${(activeStory.recommendations || []).map((rec, i) => `${i + 1}. ${rec}`).join('
     setManualChapters(prev => prev.map((c, i) =>
       i === idx ? { ...c, chartData: (c.chartData || []).filter((_, j) => j !== rowIdx) } : c
     ));
+  };
+
+  // الرسوم المتاحة للاستيراد: عناصر اللوحات المبنية على نفس مجموعة القصة،
+  // مجموعة حسب اللوحة حتى يختار المستخدم من قائمة منظمة لا من عشرات العناصر.
+  const importableCharts = useMemo(() => {
+    const groups = new Map<string, { id: string; name: string; widgets: WidgetConfig[] }>();
+    importableChartWidgets(dashboards, activeDataset?.id).forEach(({ dashboard, widget }) => {
+      const entry = groups.get(dashboard.id) || {
+        id: dashboard.id,
+        name: dashboard.nameAr || dashboard.name || dashboard.title,
+        widgets: [],
+      };
+      entry.widgets.push(widget);
+      groups.set(dashboard.id, entry);
+    });
+    return Array.from(groups.values());
+  }, [dashboards, activeDataset?.id]);
+
+  /**
+   * استيراد رسم من لوحة التحكم: العنصر يحمل مواصفة لا بيانات، فتُعاد حساب سلسلته
+   * من صفوف المجموعة الحالية بنفس التجميع والفلاتر — لا نسخ أرقام محفوظة.
+   */
+  const importChartFromWidget = (idx: number, encoded: string) => {
+    const [dashboardId, widgetId] = encoded.split('||');
+    const dashboard = (dashboards || []).find(d => d.id === dashboardId);
+    const widget = dashboard?.widgets?.find(w => w.id === widgetId);
+    if (!dashboard || !widget) return;
+    const rows = Array.isArray(activeDataset?.data) ? activeDataset!.data : [];
+    const imported = buildChapterChartFromWidget(widget, dashboard, rows, isAr ? 'ar' : 'en');
+    if (!imported) {
+      toast({
+        title: isAr ? 'تعذّر استيراد الرسم' : 'Chart Not Imported',
+        description: isAr
+          ? 'لا توجد صفوف محمّلة للمجموعة أو أن أعمدة العنصر غير موجودة فيها. افتح المجموعة من صفحة مجموعات البيانات ثم أعد المحاولة.'
+          : 'No rows are loaded for this dataset, or the widget columns are missing from it. Open the dataset once, then retry.',
+        variant: 'warning',
+      });
+      return;
+    }
+    updateManualChapter(idx, {
+      chartType: imported.chartType,
+      chartData: imported.chartData,
+      xAxis: imported.xAxis,
+      yAxis: imported.yAxis,
+      chartExplanation: imported.explanation,
+      chartExplanationAr: imported.explanationAr,
+      chartConfig: widget,
+    });
+    toast({
+      title: isAr ? 'تم استيراد الرسم' : 'Chart Imported',
+      description: isAr
+        ? `${imported.chartData.length} فئة أُعيد حسابها من ${imported.rowsUsed.toLocaleString('en-US')} صفًا.`
+        : `${imported.chartData.length} categories recomputed from ${imported.rowsUsed.toLocaleString('en-US')} rows.`,
+      variant: 'success',
+    });
   };
 
   const handleSaveManualStory = () => {
@@ -1092,6 +1149,37 @@ ${(activeStory.recommendations || []).map((rec, i) => `${i + 1}. ${rec}`).join('
                       placeholder={isAr ? 'نص السرد التحليلي لهذا الفصل...' : 'Analytical narrative text for this chapter...'}
                       className="w-full bg-[var(--cds-layer-02)] border border-[var(--cds-border-subtle)] text-[var(--cds-text-01)] text-xs px-2 py-1.5 focus:border-[var(--cds-interactive-01)] focus:outline-none"
                     />
+
+                    {/* Import a chart that already exists on a dashboard */}
+                    {importableCharts.length > 0 && (
+                      <div className="space-y-1">
+                        <select
+                          value=""
+                          onChange={e => { if (e.target.value) importChartFromWidget(idx, e.target.value); }}
+                          className="w-full bg-[var(--cds-layer-02)] border border-[var(--cds-border-subtle)] text-[var(--cds-text-01)] text-xs px-2 py-1.5 font-mono focus:border-[var(--cds-interactive-01)] focus:outline-none"
+                        >
+                          <option value="">
+                            {isAr ? 'استيراد رسم من لوحة تحكم…' : 'Import a chart from a dashboard…'}
+                          </option>
+                          {importableCharts.map(group => (
+                            <optgroup key={group.id} label={group.name}>
+                              {group.widgets.map(w => (
+                                <option key={w.id} value={`${group.id}||${w.id}`}>
+                                  {w.titleAr || w.title} — {w.type}
+                                </option>
+                              ))}
+                            </optgroup>
+                          ))}
+                        </select>
+                        {ch.chartConfig && (
+                          <p className="text-[10px] font-mono text-[#33b1ff]">
+                            {isAr
+                              ? `مستورد من اللوحة: ${ch.chartConfig.titleAr || ch.chartConfig.title}`
+                              : `Imported from dashboard: ${ch.chartConfig.title}`}
+                          </p>
+                        )}
+                      </div>
+                    )}
 
                     {/* Chart data rows */}
                     <div className="space-y-1">

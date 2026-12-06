@@ -329,6 +329,11 @@ export function buildStoryFromAgentReport(
     recommendationsAr: Array.isArray(report.recommendationsAr) ? report.recommendationsAr.filter(isNonEmptyString) : [],
     generatedAt: new Date().toISOString(),
     author: 'AI Agent Copilot',
+    // الخادم يُرفق أساس البيانات بالتقرير؛ حمله مع القصة يجعلها «حيّة»
+    // بدل «لم يُلتقط أساس… أُنشئ بواسطة المساعد».
+    dataBaseline: report?.dataBaseline && Array.isArray(report.dataBaseline.columns)
+      ? report.dataBaseline
+      : undefined,
   };
 }
 

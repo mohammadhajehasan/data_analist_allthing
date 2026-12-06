@@ -68,7 +68,8 @@ const SidebarNavList: React.FC<{ isCollapsed?: boolean; isMobile?: boolean; onNa
     { id: 'intelligence', label: t.nav.intelligence, icon: Sparkles, badge: '20×' },
     { id: 'decisions', label: t.nav.decisions, icon: Scale, badge: 'OR' },
     { id: 'audit', label: t.nav.audit, icon: ShieldAlert },
-    { id: 'admin', label: t.nav.admin, icon: Settings },
+    // الإدارة تظهر للمدير فقط؛ غير المدير كان يفتح صفحة تفشل كل طلباتها بـ403
+    ...(user?.role === 'admin' ? [{ id: 'admin', label: t.nav.admin, icon: Settings }] : []),
     { id: 'developer', label: t.nav.developer, icon: Contact },
 
   // صفحة طلبات الاقتراحات — للأدمن فقط

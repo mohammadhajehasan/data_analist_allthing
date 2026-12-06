@@ -316,7 +316,8 @@ export const DatasetsPage: React.FC = () => {
       format: parsedResult.format as DatasetFormat,
       rowCount: parsedResult.data.length,
       columnCount: parsedResult.columns.length,
-      sizeBytes: parsedResult.sizeBytes || 24000,
+      // حجم حقيقي أو صفر — لا رقم مخترع يظهر كأنه قياس
+      sizeBytes: parsedResult.sizeBytes || 0,
       columns: parsedResult.columns,
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
@@ -339,11 +340,12 @@ export const DatasetsPage: React.FC = () => {
       setUploadProgress(prev => Math.max(prev ?? 0, 35));
       addDataset(newDs);
       setPreviewDatasetId(newDs.id);
+      // إضافة محلية ثم رفع للخادم: لا نعلن "حُفظت" قبل أن يؤكد الخادم.
       toast.success(
-        isAr ? 'تمت إضافة مجموعة البيانات بنجاح!' : 'Dataset Ingested Successfully!',
+        isAr ? 'أُضيفت مجموعة البيانات' : 'Dataset added',
         isAr
-          ? `تم استيراد ${newDs.name} (${newDs.rowCount.toLocaleString()} صف و ${newDs.columnCount} حقل).`
-          : `Ingested ${newDs.name} (${newDs.rowCount.toLocaleString()} records, ${newDs.columnCount} columns).`
+          ? `استُورد ${newDs.name} (${newDs.rowCount.toLocaleString()} صف و ${newDs.columnCount} حقل) — جارٍ حفظها على الخادم.`
+          : `${newDs.name} ingested (${newDs.rowCount.toLocaleString()} records, ${newDs.columnCount} columns) — saving to the server now.`
       );
       setShowUploadModal(false);
       setParsedResult(null);
@@ -898,6 +900,10 @@ export const DatasetsPage: React.FC = () => {
                                 لحالة «بلا بيانات نشطة» والخروج منها (إصلاح نقدي الاختبار 27/10) */}
                             <button
                               onClick={() => {
+                                  // حذف بلا تأكيد كان يزيل مجموعة كاملة بنقرة واحدة
+                                  if (!window.confirm(isAr
+                                    ? `حذف «${ds.name}» نهائيًا من حسابك؟`
+                                    : `Permanently delete “${ds.name}” from your account?`)) return;
                                   deleteDataset(ds.id);
                                   if (previewDatasetId === ds.id) {
                                     const remaining = datasets.filter(d => d.id !== ds.id);

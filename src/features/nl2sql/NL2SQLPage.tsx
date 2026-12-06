@@ -62,6 +62,18 @@ export const NL2SQLPage: React.FC = () => {
 
   const [activeSubTab, setActiveSubTab] = useState<'editor' | 'arena' | 'config'>('editor');
 
+  // العيّنات كانت تفترض وجود عمودي category/revenue في أي مجموعة، فيفشل
+  // تنفيذها على بيانات حقيقية. نختار عمودًا رقميًا وعمود تسمية من المخطط.
+  const sampleCols = (() => {
+    const cols = (activeDataset?.columns || []) as Array<{ name?: string; type?: string }>;
+    const named = cols.filter(c => c.name).map(c => ({ name: String(c.name), type: String(c.type || '') }));
+    const numeric = named.find(c => /int|float|double|real|decimal|numeric|number|money/i.test(c.type))?.name
+      || named.find(c => !/date|time|bool/i.test(c.type))?.name || 'value';
+    const label = named.find(c => c.name !== numeric)?.name || 'category';
+    const table = activeDataset?.name?.replace(/\s+/g, '_')?.toLowerCase() || 'dataset';
+    return { numeric, label, table };
+  })();
+
   const [question, setQuestion] = useState(
     language === 'ar'
       ? 'احسب إجمالي الإيرادات ومتوسط الأرباح لكل تصنيف ورتبها تنازلياً حسب الإيرادات'
@@ -69,7 +81,7 @@ export const NL2SQLPage: React.FC = () => {
   );
 
   const [sqlCode, setSqlCode] = useState(
-    `SELECT category, SUM(revenue) AS total_revenue, AVG(profit) AS avg_profit, COUNT(*) AS order_count\nFROM ${activeDataset?.name?.replace(/\s+/g, '_')?.toLowerCase() || 'dataset'}\nGROUP BY category\nORDER BY total_revenue DESC\nLIMIT 20;`
+    `SELECT ${sampleCols.label}, SUM(${sampleCols.numeric}) AS total_value, AVG(${sampleCols.numeric}) AS avg_value, COUNT(*) AS row_count\nFROM ${sampleCols.table}\nGROUP BY ${sampleCols.label}\nORDER BY total_value DESC\nLIMIT 20;`
   );
 
   // الإدخال الصوتي للسؤال التحليلي عبر المكوّن الموحّد (نفس سلوك كل الحقول)
@@ -407,16 +419,17 @@ addAuditLog({
 
   // Sample query presets
   const loadPresetQuery = (type: 'standard' | 'typo' | 'missingGroup' | 'orderByMisplaced') => {
-    const tableName = activeDataset?.name?.replace(/\s+/g, '_')?.toLowerCase() || 'dataset';
+    const { table, numeric, label } = sampleCols;
     if (type === 'standard') {
-      setSqlCode(`SELECT category, SUM(revenue) AS total_revenue, AVG(profit) AS avg_profit\nFROM ${tableName}\nWHERE revenue > 100\nGROUP BY category\nORDER BY total_revenue DESC\nLIMIT 15;`);
+      setSqlCode(`SELECT ${label}, SUM(${numeric}) AS total_value, AVG(${numeric}) AS avg_value\nFROM ${table}\nWHERE ${numeric} > 100\nGROUP BY ${label}\nORDER BY total_value DESC\nLIMIT 15;`);
       setExecutionError(null);
     } else if (type === 'typo') {
-      setSqlCode(`SEELCT categry, SUM(revenu) AS total_revenue\nFROMM ${tableName}\nWHER revenu > 50\nGRUP BY categry\nLIMT 10;`);
+      setSqlCode(`SEELCT ${label}, SUM(${numeric}) AS total_value\nFROMM ${table}\nWHER ${numeric} > 50\nGRUP BY ${label}\nLIMT 10;`);
     } else if (type === 'missingGroup') {
-      setSqlCode(`SELECT category, region, SUM(revenue) AS total_revenue, COUNT(*)\nFROM ${tableName}\nLIMIT 20;`);
+      setSqlCode(`SELECT ${label}, SUM(${numeric}) AS total_value, COUNT(*)\nFROM ${table}\nLIMIT 20;`);
     } else if (type === 'orderByMisplaced') {
-      setSqlCode(`SELECT category, SUM(revenue) AS total_revenue\nFROM ${tableName}\nGROUP BY category\nWHERE revenue > 500;`);
+      // خطأ مقصود: زر «ترتيب خاطئ» لاختبار كشف البنود في غير موضعها
+      setSqlCode(`SELECT ${label}, SUM(${numeric}) AS total_value\nFROM ${table}\nGROUP BY ${label}\nWHERE ${numeric} > 500;`);
     }
   };
 

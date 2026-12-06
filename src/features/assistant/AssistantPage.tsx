@@ -17,6 +17,7 @@ import {
   Plus,
   Terminal,
   BrainCircuit,
+  Square,
 } from 'lucide-react';
 
 export const AssistantPage: React.FC = () => {
@@ -49,6 +50,8 @@ export const AssistantPage: React.FC = () => {
   const [isThinking, setIsThinking] = useState(false);
   const [lastError, setLastError] = useState<string | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
+  // مرجع الطلب الجاري — يُمكّن زر «إيقاف» من إلغاء توليد طويل بدل الانتظار الأعمى
+  const activeRequestRef = useRef<AbortController | null>(null);
 
   // أنشئ جلسة تحليلية تلقائياً عند فتح المساعد إن لم توجد جلسات
   useEffect(() => {
@@ -105,8 +108,13 @@ export const AssistantPage: React.FC = () => {
       (a, b) => new Date(b.generatedAt).getTime() - new Date(a.generatedAt).getTime(),
     )[0] || null;
 
+      // سقف زمني للطلب: بلا إلغاء يبقى المؤشر يدور إلى الأبد عند تعليق المزوّد.
+      const controller = new AbortController();
+      activeRequestRef.current = controller;
+      const requestTimeout = window.setTimeout(() => controller.abort(), 240_000);
       const res = await fetch('/api/assistant/chat', {
         method: 'POST',
+        signal: controller.signal,
         headers: { 'Content-Type': 'application/json', ...aiAuthHeaders() },
         body: JSON.stringify({
           message: text,
@@ -116,6 +124,9 @@ export const AssistantPage: React.FC = () => {
           endpointUrl: activeProviderConf.endpointUrl,
           apiKey: activeProviderConf.apiKey,
           datasetContext: targetDataset ? {
+            // الخادم يربط التحليل بمجموعة بعينها عبر id؛ إسقاطه كان يجعل
+            // الأدوات تعمل على مجموعة أخرى أو على لا شيء.
+            id: targetDataset.id,
             name: targetDataset.name,
             rowCount: targetDataset.rowCount,
             columns: targetDataset.columns,
@@ -138,6 +149,7 @@ export const AssistantPage: React.FC = () => {
       });
 
       if (!res.ok) {
+        window.clearTimeout(requestTimeout);
         const errJson = await res.json().catch(() => null) as any;
         // الخادم يعيد { error: { message } } أو { error: 'نص' } أو { message } — استخرج السبب الحقيقي
         const realMsg = errJson?.error?.message || (typeof errJson?.error === 'string' ? errJson.error : null) || errJson?.message || `HTTP ${res.status}`;
@@ -159,6 +171,7 @@ export const AssistantPage: React.FC = () => {
         throw new Error(realMsg);
       }
 
+      window.clearTimeout(requestTimeout);
       const data = await res.json();
 
       let replyContent = data.reply || (language === 'ar' ? 'تمت معالجة استفسارك التحليلي بنجاح.' : 'Analytical query analyzed.');
@@ -263,30 +276,32 @@ export const AssistantPage: React.FC = () => {
         }
 
         if (selection.navigateTab) {
-          const tab = selection.navigateTab;
-          setTimeout(() => {
-            setActiveTab(tab as any);
-          }, 1500); // Wait 1.5s for the user to see the message before navigating
+          // التنقّل فورًا: التأجيل 1.5 ثانية كان يُخفي أن الطلب لم يكتمل
+          setActiveTab(selection.navigateTab);
         }
       }
     } catch (err: any) {
       console.error('Error in chat assistant:', err);
-      setLastError(err?.message || 'Connection error');
-      const fallbackMsg: ChatMessage = {
+      const aborted = err?.name === 'AbortError';
+      const detail = typeof err?.message === 'string' && err.message !== 'Failed to fetch' ? err.message : null;
+      setLastError(detail || (aborted ? 'timeout' : 'Connection error'));
+      // لا رد ملفّق: كان الفشل يعرض رسالة "تم فحص البيانات" بلا أي فحص.
+      // نُعلن الفشل وسببه ونطلب إعادة المحاولة.
+      const failureMsg: ChatMessage = {
         id: `msg-${Date.now() + 1}`,
         sender: 'assistant',
         content: language === 'ar'
-          ? (targetDataset
-              ? `بناءً على مجموعة البيانات النشطة (${targetDataset.name})، تم فحص العلاقات الإحصائية للأعمدة وتأكيد استقرار النموذج.`
-              : 'أهلاً بك! يمكنك سؤالي عن تحليل البيانات، أو كتابة استعلامات SQL، أو رفع مجموعة بيانات لبدء الفحص.')
-          : (targetDataset
-              ? `Based on active dataset (${targetDataset.name}), statistical trends and column distributions have been analyzed.`
-              : 'Welcome! You can ask questions about data modeling, SQL queries, or upload a dataset to begin profiling.'),
+          ? (aborted
+              ? 'استغرق الطلب وقتًا طويلًا فأُلغي. لم يُحلَّل أي شيء — أعد المحاولة أو اختر مزوّدًا آخر من صفحة النماذج.'
+              : `تعذّر إكمال الطلب${detail ? ` (${detail})` : ''}. لم يُنشأ تحليل. تحقق من اتصالك أو مزوّد النموذج ثم أعد المحاولة.`)
+          : (aborted
+              ? 'The request timed out and was cancelled. Nothing was analysed — retry, or pick another provider in Models.'
+              : `The request could not be completed${detail ? ` (${detail})` : ''}. No analysis was produced. Check your connection or model provider and retry.`),
         timestamp: new Date().toISOString(),
-        sqlSnippet: targetDataset ? `SELECT * FROM ${targetDataset.name.replace(/\s+/g, '_').toLowerCase()} LIMIT 10;` : undefined,
       };
-      addChatMessage(activeChatSession.id, fallbackMsg);
+      addChatMessage(activeChatSession.id, failureMsg);
     } finally {
+      activeRequestRef.current = null;
       setIsThinking(false);
     }
   };
@@ -496,6 +511,15 @@ export const AssistantPage: React.FC = () => {
               </div>
               <div className="p-3 bg-[var(--cds-layer-01)] border border-[var(--cds-border-subtle)] text-xs font-mono text-[var(--cds-interactive-01)] flex items-center gap-2">
                 <span>Analyzing data context &amp; synthesizing insights...</span>
+                <button
+                  type="button"
+                  onClick={() => activeRequestRef.current?.abort()}
+                  className="ms-1 inline-flex items-center gap-1 px-2 py-1 text-[10px] rounded border border-[#da1e28]/50 text-[#ff8389] hover:bg-[#da1e28]/15"
+                  aria-label={language === 'ar' ? 'إيقاف التوليد' : 'Stop generation'}
+                >
+                  <Square className="w-3 h-3" />
+                  {language === 'ar' ? 'إيقاف' : 'Stop'}
+                </button>
               </div>
             </div>
           )}

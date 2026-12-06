@@ -481,7 +481,12 @@ export async function verifyPasswordResetCode(channel: ResetChannel, target: str
 /** تعيين كلمة المرور الجديدة عبر تذكرة الاستخدام-الواحد. */
 export async function confirmPasswordResetWithTicket(ticket: string, newPassword: string): Promise<{ ok: boolean; message: string }> {
   if (!ticket || typeof newPassword !== 'string') return { ok: false, message: 'بيانات ناقصة' };
-  if (newPassword.length < 6) return { ok: false, message: 'كلمة المرور يجب أن تكون 6 أحرف على الأقل' };
+  // نفس سياسة التسجيل بالضبط: 8 أحرف + حرف + رقم. سياسة أضعف هنا كانت
+  // تسمح بكلمة مرور يرفضها نموذج الدخول (minLength=8) فيُقفل المستخدم حسابه.
+  if (newPassword.length < 8) return { ok: false, message: 'كلمة المرور يجب أن تكون 8 أحرف على الأقل' };
+  if (!/[a-zA-Z\u0600-\u06FF]/.test(newPassword) || !/\d/.test(newPassword)) {
+    return { ok: false, message: 'أضف حرفاً واحداً ورقماً واحداً على الأقل لكلمة المرور' };
+  }
   const h = hashOf(ticket);
   const meta = ticketMetaByHash.get(h);
   if (!meta) return { ok: false, message: 'تذكرة غير صالحة أو مستخدمة مسبقاً — أعد التحقق من الرمز' };

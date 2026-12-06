@@ -222,7 +222,8 @@ export function mapType(col: ErColumn, dialect: SqlDialect): string {
           return `VARCHAR2(${len})`;
         }
         case 'char': case 'nchar': case 'character': return `CHAR(${params.length ? p0() : '1'})`;
-        case 'text': case 'clob': case 'string': case 'json': case 'jsonb': return 'CLOB';
+        // 'string' سبق في فرع varchar أعلاه — تكراره هنا فرع ميت
+        case 'text': case 'clob': case 'json': case 'jsonb': return 'CLOB';
         case 'boolean': case 'bool': case 'bit': return 'NUMBER(1)';
         case 'float': case 'double': case 'double precision': return 'BINARY_DOUBLE';
         case 'real': return 'BINARY_FLOAT';
