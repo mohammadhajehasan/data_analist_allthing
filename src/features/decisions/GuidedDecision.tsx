@@ -16,6 +16,7 @@ import { useApp } from '../../context/AppContext';
 import { api } from './api';
 import { Badge, Btn, Card, ErrorLine, Field, inputClass, nf } from './ui';
 import { exportDecisionHtml, exportDecisionWord, printDecision, type DecisionExportInput } from './decisionExport';
+import { SCENARIO_DEFINITIONS, bindingChanges, buildScenarioModel, type ScenarioDefinition } from './scenarios';
 
 // ---------------------------------------------------------------------------
 // الأنواع
@@ -73,6 +74,13 @@ interface SolverSummary {
 interface SolverResponse {
   summary: SolverSummary;
   narrative?: { headline?: string; paragraphs?: string[]; nextSteps?: string[] };
+}
+
+/** نتيجة سيناريو واحد: تعريف التغيير والحلّ المقابل، أو سبب فشله. */
+interface ScenarioOutcome {
+  definition: ScenarioDefinition;
+  summary: SolverSummary | null;
+  error?: string;
 }
 
 /** نسخة مُجمّدة من قرار محلول: تُقارن معها بعد تغيير رقم أو طلب واحد. */
@@ -226,6 +234,10 @@ export const GuidedDecision: React.FC = () => {
   const [presetId, setPresetId] = useState<string | null>(PRESETS[0].id);
   const [exportNotice, setExportNotice] = useState<string | null>(null);
   const [baseline, setBaseline] = useState<DecisionSnapshot | null>(null);
+  const [scenarioPct, setScenarioPct] = useState('10');
+  const [scenarios, setScenarios] = useState<ScenarioOutcome[] | null>(null);
+  const [scenarioBusy, setScenarioBusy] = useState(false);
+  const [scenarioError, setScenarioError] = useState<string | null>(null);
 
   const applyPreset = (preset: Preset) => {
     const next = presetToState(preset);
@@ -237,6 +249,8 @@ export const GuidedDecision: React.FC = () => {
     setPresetId(preset.id);
     setResult(null);
     setError(null);
+    setScenarios(null);
+    setScenarioError(null);
   };
 
   const addVar = () => {
@@ -323,9 +337,13 @@ export const GuidedDecision: React.FC = () => {
         options: { timeLimitSec: 10, mipGap: 1e-4 },
       });
       setResult(response);
+      // أي حلّ جديد يجعل سيناريوهات الحلّ السابق قديمة — لا تُعرض أرقامها.
+      setScenarios(null);
+      setScenarioError(null);
     } catch (e) {
       setError((e as Error).message);
       setResult(null);
+      setScenarios(null);
     } finally {
       setBusy(false);
     }
@@ -341,6 +359,42 @@ export const GuidedDecision: React.FC = () => {
     setPresetId(PRESETS[0].id);
     setResult(null);
     setError(null);
+    setScenarios(null);
+    setScenarioError(null);
+  };
+
+  /**
+   * حلّ ثلاثة بدائل حتمية للنموذج الحالي (سعة ‑/طلب +/هامش ‑). كل بديل
+   * يُحلّ على الخادم بنفس المحرّك، فلا تُخترع أرقام في الواجهة.
+   */
+  const runScenarios = async () => {
+    if (!summary) return;
+    const percent = Number(scenarioPct);
+    if (!Number.isFinite(percent) || percent <= 0 || percent >= 90) {
+      setScenarioError(ar ? 'أدخل نسبة بين 1 و89.' : 'Enter a percentage between 1 and 89.');
+      return;
+    }
+    setScenarioBusy(true);
+    setScenarioError(null);
+    try {
+      const model = buildModel();
+      const outcomes = await Promise.all(
+        SCENARIO_DEFINITIONS.map(async (definition): Promise<ScenarioOutcome> => {
+          try {
+            const response = await api<SolverResponse>('/api/decisions/solve', {
+              model: buildScenarioModel(model as any, definition.kind, percent),
+              options: { timeLimitSec: 10, mipGap: 1e-4 },
+            });
+            return { definition, summary: response.summary };
+          } catch (e) {
+            return { definition, summary: null, error: (e as Error).message };
+          }
+        }),
+      );
+      setScenarios(outcomes);
+    } finally {
+      setScenarioBusy(false);
+    }
   };
 
   const directionWord = direction === 'max' ? (ar ? 'نُعظّم' : 'maximize') : (ar ? 'نُقلّل' : 'minimize');
@@ -527,6 +581,40 @@ export const GuidedDecision: React.FC = () => {
     ? (direction === 'max' ? comparison.delta > 0 : comparison.delta < 0)
     : null;
   const signed = (value: number) => `${value > 0 ? '+' : ''}${nf(value, 2)}`;
+
+  const scenarioStatusLabel = (outcome: ScenarioOutcome): string => {
+    if (!outcome.summary) return ar ? 'فشل' : 'Failed';
+    switch (outcome.summary.status) {
+      case 'optimal': return ar ? 'أمثل' : 'Optimal';
+      case 'infeasible': return ar ? 'متعارض' : 'Infeasible';
+      case 'unbounded': return ar ? 'بلا حد' : 'Unbounded';
+      case 'time_limit': return ar ? 'ضمن المهلة' : 'Time limit';
+      default: return ar ? 'خطأ' : 'Error';
+    }
+  };
+
+  /** أشدّ سيناريو أثرًا + الطلب الذي صار ملزمًا بسببه — جملة واحدة قابلة للتنفيذ. */
+  const scenarioInsight = useMemo(() => {
+    if (!scenarios || !summary || summary.objective === null) return null;
+    const solved = scenarios.filter(
+      (outcome): outcome is ScenarioOutcome & { summary: SolverSummary } =>
+        Boolean(outcome.summary) && outcome.summary!.status === 'optimal' && outcome.summary!.objective !== null,
+    );
+    if (solved.length === 0) return null;
+    const deltas = solved.map(outcome => ({
+      outcome,
+      delta: (outcome.summary.objective as number) - (summary.objective as number),
+    }));
+    const worst = deltas.reduce((current, candidate) => {
+      if (direction === 'max') return candidate.delta < current.delta ? candidate : current;
+      return candidate.delta > current.delta ? candidate : current;
+    });
+    return {
+      title: ar ? worst.outcome.definition.titleAr : worst.outcome.definition.titleEn,
+      delta: worst.delta,
+      changes: bindingChanges(summary.requirements, worst.outcome.summary.requirements),
+    };
+  }, [scenarios, summary, direction, ar]);
 
   return (
     <div className="grid gap-4 xl:grid-cols-[minmax(0,1fr)_minmax(0,0.85fr)]">
@@ -975,7 +1063,8 @@ export const GuidedDecision: React.FC = () => {
                 >
                   <span className="block text-[10px] text-[var(--cds-text-03)]">{ar ? 'الفرق' : 'Delta'}</span>
                   <strong
-                    className={`text-sm ${
+                    dir="ltr"
+                    className={`block text-sm ${
                       objectiveBetter === null
                         ? 'text-[var(--cds-text-01)]'
                         : objectiveBetter
@@ -986,7 +1075,7 @@ export const GuidedDecision: React.FC = () => {
                     {comparison.delta === null ? '—' : signed(comparison.delta)}
                   </strong>
                   {comparison.percent !== null && (
-                    <span className="block text-[10px] text-[var(--cds-text-03)]">
+                    <span dir="ltr" className="block text-[10px] text-[var(--cds-text-03)]">
                       {`${comparison.percent > 0 ? '+' : ''}${comparison.percent.toFixed(2)}%`}
                     </span>
                   )}
@@ -1012,6 +1101,7 @@ export const GuidedDecision: React.FC = () => {
                       <td className="py-1 text-end font-mono text-[var(--cds-text-02)]">{nf(row.before)}</td>
                       <td className="py-1 text-end font-mono text-[var(--cds-text-01)]">{row.after === null ? '—' : nf(row.after)}</td>
                       <td
+                        dir="ltr"
                         className={`py-1 text-end font-mono ${
                           row.delta === null || row.delta === 0 ? 'text-[var(--cds-text-03)]' : 'text-[#78a9ff]'
                         }`}
@@ -1045,6 +1135,138 @@ export const GuidedDecision: React.FC = () => {
                   </p>
                 ))}
               </div>
+            </div>
+          </Card>
+        ) : null}
+
+        {/* السيناريوهات: نفس النموذج بعد تغيير واحد، بلا مساس بالمعروض */}
+        {summary ? (
+          <Card
+            title={ar ? 'السيناريوهات — ماذا لو تغيّر رقم؟' : 'Scenarios — what if one number changes?'}
+            hint={ar
+              ? 'ثلاثة بدائل حتمية تُحلّ بنفس المحرّك: سعة أقل، طلب أعلى، هامش أقل. النموذج المعروض لا يتغيّر.'
+              : 'Three deterministic variants solved by the same engine: less capacity, higher demand, thinner margin. Your displayed model is untouched.'}
+            icon={Sparkles}
+          >
+            <div className="space-y-3">
+              <div className="flex flex-wrap items-end gap-2">
+                <Field label={ar ? 'نسبة التغيير %' : 'Change %'}>
+                  <input
+                    value={scenarioPct}
+                    onChange={(event) => setScenarioPct(event.target.value)}
+                    inputMode="decimal"
+                    className={`${inputClass} w-24`}
+                    aria-label={ar ? 'نسبة تغيير السيناريو' : 'Scenario change percentage'}
+                  />
+                </Field>
+                <Btn onClick={runScenarios} busy={scenarioBusy} tone="ghost">
+                  {ar ? 'احسب السيناريوهات' : 'Run scenarios'}
+                </Btn>
+                <span className="text-[10px] leading-relaxed text-[var(--cds-text-03)]">
+                  {ar ? 'سعة − / طلب + / هامش −' : 'capacity − / demand + / margin −'}
+                </span>
+              </div>
+
+              <ErrorLine message={scenarioError} />
+
+              {scenarios && (
+                <div className="space-y-2">
+                  <table className="w-full table-fixed text-[11px]">
+                    <thead>
+                      <tr className="text-[10px] text-[var(--cds-text-03)]">
+                        <th className="w-[46%] text-start font-normal">{ar ? 'السيناريو' : 'Scenario'}</th>
+                        <th className="w-[18%] text-end font-normal whitespace-nowrap">{ar ? 'الهدف' : 'Objective'}</th>
+                        <th className="w-[22%] text-end font-normal whitespace-nowrap">{ar ? 'الفرق' : 'Delta'}</th>
+                        <th className="w-[14%] text-end font-normal whitespace-nowrap">{ar ? 'الحالة' : 'Status'}</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {scenarios.map((outcome) => {
+                        const objective = outcome.summary?.objective ?? null;
+                        const delta = objective !== null && summary.objective !== null ? objective - summary.objective : null;
+                        const changes = outcome.summary
+                          ? bindingChanges(summary.requirements, outcome.summary.requirements)
+                          : null;
+                        const percent = summary.objective !== null && delta !== null && summary.objective !== 0
+                          ? (delta / Math.abs(summary.objective)) * 100
+                          : null;
+                        return (
+                          <tr key={outcome.definition.id} className="border-t border-[var(--cds-border-subtle)] align-top">
+                            <td className="py-2 pe-2 text-[var(--cds-text-01)]">
+                              <strong>{ar ? outcome.definition.titleAr : outcome.definition.titleEn}</strong>
+                              <span className="block text-[10px] leading-relaxed text-[var(--cds-text-03)]">
+                                {ar ? outcome.definition.descriptionAr : outcome.definition.descriptionEn}
+                              </span>
+                              {outcome.error ? (
+                                <span className="mt-0.5 block text-[10px] text-[var(--cds-danger)]">{outcome.error}</span>
+                              ) : changes && (changes.newlyBinding.length > 0 || changes.released.length > 0) ? (
+                                <span className="mt-0.5 flex flex-wrap gap-1 text-[10px]">
+                                  {changes.newlyBinding.length > 0 && (
+                                    <span className="rounded border border-[#f1c21b]/40 px-1 py-0.5 text-[#f1c21b]">
+                                      + {changes.newlyBinding.join(ar ? '، ' : ', ')}
+                                    </span>
+                                  )}
+                                  {changes.released.length > 0 && (
+                                    <span className="rounded border border-[var(--cds-border-subtle)] px-1 py-0.5 text-[var(--cds-text-03)]">
+                                      − {changes.released.join(ar ? '، ' : ', ')}
+                                    </span>
+                                  )}
+                                </span>
+                              ) : (
+                                <span className="mt-0.5 block text-[10px] text-[var(--cds-text-03)]">
+                                  {ar ? 'الطلبات الملزِمة: لا تغيير' : 'Binding requests: no change'}
+                                </span>
+                              )}
+                            </td>
+                            <td className="py-2 text-end font-mono text-[var(--cds-text-01)]" dir="ltr">{nf(objective)}</td>
+                            <td
+                              className={`py-2 text-end font-mono ${
+                                delta === null || delta === 0
+                                  ? 'text-[var(--cds-text-03)]'
+                                  : (direction === 'max' ? delta > 0 : delta < 0)
+                                    ? 'text-[#42be65]'
+                                    : 'text-[#fa4d56]'
+                              }`}
+                              dir="ltr"
+                            >
+                              {delta === null ? '—' : signed(delta)}
+                              {percent !== null && (
+                                <span className="block text-[10px] text-[var(--cds-text-03)]">
+                                  {`${percent > 0 ? '+' : ''}${percent.toFixed(1)}%`}
+                                </span>
+                              )}
+                            </td>
+                            <td className="py-2 text-end text-[10px] text-[var(--cds-text-02)] whitespace-nowrap">{scenarioStatusLabel(outcome)}</td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+
+                  {scenarioInsight && (
+                    <p className="text-[11px] leading-relaxed text-[var(--cds-text-01)] rounded-lg border border-[#f1c21b]/30 bg-[#f1c21b]/5 px-2.5 py-2">
+                      {ar ? 'أشدّ السيناريوهات أثرًا: ' : 'Largest impact: '}
+                      <strong>{scenarioInsight.title}</strong>
+                      {' — '}
+                      {ar ? 'الهدف ' : 'objective '}
+                      <span dir="ltr" className="font-mono">{signed(scenarioInsight.delta)}</span>
+                      {scenarioInsight.changes.newlyBinding.length > 0 && (
+                        <>
+                          {' · '}
+                          {ar ? 'يصبح ملزِمًا: ' : 'becomes binding: '}
+                          <strong>{scenarioInsight.changes.newlyBinding.join(ar ? '، ' : ', ')}</strong>
+                        </>
+                      )}
+                    </p>
+                  )}
+
+                  <p className="text-[10px] leading-relaxed text-[var(--cds-text-03)]">
+                    {ar
+                      ? 'السيناريوهات تحليلية فقط: لا تُطبَّق على نموذجك. لحفظ نسخة ثم مقارنتها بعد تغيير يدوي، استخدم زر «احفظ نسخة للمقارنة» أعلاه.'
+                      : 'Scenarios are analytical only: your model is not modified. To freeze a version and compare after a manual change, use “Save snapshot” above.'}
+                  </p>
+                </div>
+              )}
             </div>
           </Card>
         ) : null}
