@@ -2956,7 +2956,7 @@ app.post('/api/web-search', webSearchRateLimiter, async (req, res) => {
 
 // 3. AI Assistant Chat Stream & SSE Endpoint (Multi-Provider Aware)
 app.post('/api/assistant/chat', aiServerKeyQuotaGuard, async (req, res) => {
-  const { message, dataset, datasetContext, history = [], language = 'ar', provider = 'gemini', model = 'gemini-3.8-flash', endpointUrl, apiKey, activeView, activeDashboardContext } = req.body;
+  const { message, dataset, datasetContext, history = [], language = 'ar', provider = 'gemini', model = 'gemini-3.8-flash', endpointUrl, apiKey, activeView, activeDashboardContext, activeReportContext } = req.body;
   const targetDataset = dataset || datasetContext;
   const startTime = Date.now();
   // أدلة طبقة المحلل تُحسب داخل try لكن يجب أن تبقى متاحة في catch
@@ -3012,6 +3012,21 @@ Whenever the user asks you to DO something (e.g. generate a report, make a dashb
   "tab": "tab_id" // tab_id can be: datasets, datamodeling, profiling, dashboards, nl2sql, models, reports, guide
 }
 \`\`\`
+
+4. Edit the latest saved report (only when the user asks to change an existing report):
+\`\`\`json
+{
+  "action": "UPDATE_REPORT",
+  "edit": {
+    "mode": "replace_section",
+    "sectionIndex": 0,
+    "section": { "title": "Section title", "narrative": "Rewritten narrative", "insights": ["Insight 1"] }
+  }
+}
+\`\`\`
+Allowed modes: replace_summary (executiveSummary), replace_section (sectionIndex + section), append_section (section only), remove_section (sectionIndex), set_recommendations (recommendations).
+Rules: sectionIndex is 0-based and must be one of the sections listed below; change ONLY what the user asked for; keep every number and sentence they did not ask to change; never emit UPDATE_REPORT when no report is listed, and never answer an edit request with CREATE_REPORT.
+${activeReportContext ? `Latest saved report: "${activeReportContext.title}". Sections: ${(activeReportContext.sections || []).map((s: any) => `[${s.index}] ${s.title}`).join(' | ')}.` : 'There is no saved report yet.'}
 
 If you are just answering a question, no JSON block is needed. Always respond with a conversational message explaining what you did, followed by the JSON block if an action is required.
 If you output SQL, also output a NAVIGATE action to "nl2sql".`;

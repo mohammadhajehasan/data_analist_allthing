@@ -1,6 +1,7 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { parseAssistantActions } from '../../utils/assistantActions';
 import { buildDashboardFromAgent, buildStoryFromAgentReport, selectAgentActions } from '../../utils/assistantDashboard';
+import { applyReportEdit } from '../../utils/assistantReportEdit';
 import { useApp } from '../../context/AppContext';
 import ActiveAiBadge from '../ai/ActiveAiBadge';
 import { checkAiAccess, aiAccessBlockMessage, fetchServerAiProviders, aiAuthHeaders } from '../../utils/aiAccessGuard';
@@ -24,6 +25,7 @@ export const CopilotDrawer: React.FC = () => {
     activeTab,
     activeDashboard,
     saveDataStory,
+    dataStories,
     saveDashboard,
     setActiveDashboardId,
     workspace,
@@ -77,6 +79,11 @@ export const CopilotDrawer: React.FC = () => {
       }));
 
       const activeProviderConf = aiSettings.providers[aiSettings.activeProvider] || ({} as any);
+      // نفس سياق التقرير الذي تُمرّره صفحة المساعد: بدونه لا يعرف الكوبايلوت
+      // أي تقرير يعدّل، فيولّد تقريرًا جديدًا بدل تعديل القائم.
+      const latestReport: DataStory | null = [...(dataStories || [])].sort(
+        (a, b) => new Date(b.generatedAt).getTime() - new Date(a.generatedAt).getTime(),
+      )[0] || null;
       const serverProviders = await fetchServerAiProviders();
       const access = checkAiAccess(aiSettings.activeProvider, activeProviderConf, serverProviders);
       if (!access.ok) {
@@ -106,6 +113,14 @@ export const CopilotDrawer: React.FC = () => {
           } : null,
           activeView: activeTab,
           activeDashboardContext: activeDashboard ? { name: activeDashboard.name, widgets: activeDashboard.widgets.map(w => w.title) } : null,
+          activeReportContext: latestReport ? {
+            title: latestReport.titleAr || latestReport.title,
+            executiveSummary: latestReport.executiveSummaryAr || latestReport.executiveSummary,
+            sections: (latestReport.chapters || latestReport.sections || []).map((chapter, index) => ({
+              index,
+              title: chapter.titleAr || chapter.title,
+            })),
+          } : null,
           language,
         }),
       });
@@ -153,6 +168,20 @@ export const CopilotDrawer: React.FC = () => {
             isAr ? 'تقرير غير مكتمل' : 'Incomplete Report',
             isAr ? 'ردّ النموذج لا يحوي فصولًا ذات سرد، فلم يُنشأ تقرير فارغ.' : 'The reply had no narrative sections, so no empty report was saved.',
           );
+        }
+
+        if (selection.edit) {
+          const editResult = applyReportEdit(latestReport, selection.edit.edit ?? selection.edit, isAr);
+          if (editResult.story) {
+            saveDataStory(editResult.story);
+            toast({
+              title: isAr ? 'تم تحديث التقرير' : 'Report Updated',
+              description: editResult.message,
+              variant: 'success',
+            });
+          } else {
+            toast.warning(isAr ? 'لم يُعدّل التقرير' : 'Report Not Updated', editResult.message);
+          }
         }
 
         if (selection.dashboard && targetDataset) {

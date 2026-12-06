@@ -458,6 +458,15 @@ export interface DataStoryChapter {
   takeawayAr: string;
 }
 
+/** لقطة بيانات وقت توليد القصة — أساس «ما تغيّر» في التقرير الحيّ. */
+export interface DataStoryBaseline {
+  capturedAt: string;
+  rowCount: number;
+  columns: string[];
+  numeric: Array<{ column: string; sum: number; mean: number; min: number; max: number }>;
+  groups: Array<{ column: string; counts: Record<string, number> }>;
+}
+
 export interface DataStory {
   id: string;
   datasetId: string;
@@ -480,6 +489,8 @@ export interface DataStory {
   modelUsed?: string;
   durationMs?: number;
   qualityScore?: number;
+  /** يجعل التقرير «حيًّا»: يُقارن ما تغيّر في البيانات منذ التوليد. */
+  dataBaseline?: DataStoryBaseline;
 }
 
 export interface AuditLogEntry {

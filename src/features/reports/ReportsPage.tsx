@@ -1,10 +1,12 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { useApp } from '../../context/AppContext';
 import ActiveAiBadge from '../../components/ai/ActiveAiBadge';
 import { DataStory, DataStoryChapter } from '../../types';
 import { aiAuthHeaders } from '../../utils/aiAccessGuard';
 import { useActiveDatasetRows } from '../../hooks/useActiveDatasetRows';
 import { buildReportHtml, downloadReportFile, reportFileBase } from '../../utils/reportExport';
+import { verifyStoryNumbers } from '../../utils/reportGrounding';
+import { buildStoryBaseline, diffStoryBaseline, withStoryBaseline } from '../../utils/reportLiveDiff';
 import { applyBestVoice } from '../../services/bestVoice';
 import { StoryChartRenderer } from '../../components/reports/StoryChartRenderer';
 import { AlertsPanel } from '../../components/dashboards/AlertsPanel';
@@ -39,6 +41,8 @@ import {
   PenLine,
   Sliders,
   X,
+  ShieldCheck,
+  RotateCcw,
 } from 'lucide-react';
 
 const FOCUS_ANGLES = [
@@ -211,8 +215,16 @@ export const ReportsPage: React.FC = () => {
 
   // A story created by the assistant/copilot lands in the library; open the
   // newest one so its export toolbar is available without an extra click.
+  // وكذلك: تعديل المساعد (UPDATE_REPORT) يُحفظ في المكتبة، فيجب أن تُحدّث
+  // القصة المعروضة فورًا بدل أن تبقى النسخة القديمة على الشاشة.
   useEffect(() => {
-    if (!activeStory && dataStories.length > 0) setActiveStory(dataStories[0]);
+    if (dataStories.length === 0) return;
+    if (!activeStory) {
+      setActiveStory(dataStories[0]);
+      return;
+    }
+    const latest = dataStories.find(story => story.id === activeStory.id);
+    if (latest && latest !== activeStory) setActiveStory(latest);
   }, [dataStories, activeStory]);
 
   // Handle Speech Synthesis Read-Aloud
@@ -339,8 +351,16 @@ export const ReportsPage: React.FC = () => {
         throw new Error(errMsg);
       }
       if (data.story) {
-        saveDataStory(data.story);
-        setActiveStory(data.story);
+        // لقطة الأساس هي ما يجعل التقرير «حيًّا» لاحقًا: تُحفظ مع القصة
+        // فتُقارن بها بيانات المجموعة عند كل تحديث، دون خادم إضافي.
+        // الأساس يُبنى من كامل الصفوف المحمّلة (لا من النسخة المقتطعة للطلب)،
+        // حتى تكون المقارنة اللاحقة مع نفس البيانات بنفس التغطية.
+        const storyWithBaseline = withStoryBaseline(
+          data.story,
+          buildStoryBaseline({ columns: datasetForStory.columns || [], data: datasetForStory.data || [] }),
+        );
+        saveDataStory(storyWithBaseline);
+        setActiveStory(storyWithBaseline);
         setActiveSlideIndex(0);
         toast({
           title: isAr ? 'تم توليد قصة البيانات بنجاح' : 'Data Story Synthesized Successfully',
@@ -386,7 +406,7 @@ export const ReportsPage: React.FC = () => {
     if (!activeStory) return;
     downloadReportFile(
       `${reportFileBase(activeStory)}.html`,
-      buildReportHtml(activeStory, isAr ? 'ar' : 'en'),
+      buildReportHtml(activeStory, isAr ? 'ar' : 'en', { grounding }),
       'text/html',
     );
     toast({
@@ -400,7 +420,7 @@ export const ReportsPage: React.FC = () => {
     if (!activeStory) return;
     downloadReportFile(
       `${reportFileBase(activeStory)}.doc`,
-      buildReportHtml(activeStory, isAr ? 'ar' : 'en', { forWord: true }),
+      buildReportHtml(activeStory, isAr ? 'ar' : 'en', { forWord: true, grounding }),
       'application/msword',
     );
     toast({
@@ -463,6 +483,72 @@ ${(activeStory.recommendations || []).map((rec, i) => `${i + 1}. ${rec}`).join('
   const chapters: DataStoryChapter[] = activeStory
     ? (activeStory.chapters || activeStory.sections || [])
     : [];
+
+  // فحص الأرقام يجري على صفوف المجموعة المحمّلة، لا على نصّ التقرير نفسه؛
+  // ولهذا يظهر فقط عندما تكون الصفوف متاحة فعلًا (وإلا فهو ادعاء تحقق وهمي).
+  // تقرير من مجموعة أخرى لا يُفحص بصفوف المجموعة النشطة: كانت المقارنة
+  // ستُنتج «أرقامًا بلا أصل» أو فروقًا كاذبة لمجرد أن الصفوف تخص بيانات غيرها.
+  const storyDatasetMismatch = Boolean(
+    activeStory && activeDataset && activeStory.datasetId && activeStory.datasetId !== activeDataset.id,
+  );
+
+  const grounding = useMemo(() => {
+    if (!activeStory || storyDatasetMismatch) return null;
+    const rows = Array.isArray(activeDataset?.data) ? activeDataset!.data : [];
+    if (rows.length === 0) return null;
+    return verifyStoryNumbers(
+      activeStory,
+      { columns: activeDataset?.columns || [], data: rows },
+      isAr,
+    );
+  }, [activeStory, activeDataset, isAr, storyDatasetMismatch]);
+
+  // «ما تغيّر»: مقارنة لقطة التوليد ببيانات المجموعة الحالية. تُعاد الحسبة
+  // تلقائيًا عند تحديث الصفوف، ويمكن أيضًا طلب تحديث صريح من الزر.
+  const liveDiff = useMemo(() => {
+    if (!activeStory || storyDatasetMismatch) return null;
+    return diffStoryBaseline(activeStory, activeDataset
+      ? { columns: activeDataset.columns || [], data: activeDataset.data || [] }
+      : null);
+  }, [activeStory, activeDataset, storyDatasetMismatch]);
+
+  const fmtLive = (value: number) => value.toLocaleString('en-US', { maximumFractionDigits: 2 });
+  const signedLive = (value: number) => `${value > 0 ? '+' : ''}${fmtLive(value)}`;
+
+  const captureLiveBaseline = () => {
+    if (!activeStory) return;
+    const baseline = buildStoryBaseline(activeDataset);
+    if (!baseline) {
+      toast({
+        title: isAr ? 'الصفوف غير محمّلة' : 'Rows Not Loaded',
+        description: isAr ? 'افتح المجموعة من صفحة مجموعات البيانات ثم عد لالتقاط الأساس.' : 'Open the dataset once, then come back to capture the baseline.',
+        variant: 'warning',
+      });
+      return;
+    }
+    const next = withStoryBaseline(activeStory, baseline);
+    saveDataStory(next);
+    setActiveStory(next);
+    toast({
+      title: isAr ? 'بدأ تتبّع التغييرات' : 'Change Tracking Started',
+      description: isAr
+        ? `حُفظ أساس من ${baseline.rowCount.toLocaleString('en-US')} صفًا؛ أي تحديث لاحق للمجموعة سيظهر هنا كفرق.`
+        : `Captured a ${baseline.rowCount.toLocaleString('en-US')}-row baseline; later dataset updates will show here as a diff.`,
+      variant: 'success',
+    });
+  };
+
+  const refreshLiveData = async () => {
+    if (!activeDataset) return;
+    const fresh = await loadDatasetRows(activeDataset.id);
+    if (!fresh) {
+      toast({
+        title: isAr ? 'تعذر تحديث البيانات' : 'Refresh Failed',
+        description: isAr ? 'لم تُحمّل صفوف المجموعة. تحقق من الاتصال ثم أعد المحاولة.' : 'Dataset rows could not be loaded. Check the connection and retry.',
+        variant: 'error',
+      });
+    }
+  };
 
   // ── Manual story builder handlers ──
   const updateManualChapter = (idx: number, patch: Partial<DataStoryChapter>) => {
@@ -558,8 +644,9 @@ ${(activeStory.recommendations || []).map((rec, i) => `${i + 1}. ${rec}`).join('
       durationMs: undefined,
       qualityScore: undefined,
     };
-    saveDataStory(story);
-    setActiveStory(story);
+    const storyWithBaseline = withStoryBaseline(story, buildStoryBaseline(activeDataset));
+    saveDataStory(storyWithBaseline);
+    setActiveStory(storyWithBaseline);
     toast({
       title: isAr ? 'تم حفظ القصة اليدوية' : 'Manual Story Saved',
       description: isAr ? 'تم إنشاء التقرير اليدوي مع الرسوم البيانية المخصصة.' : 'Manual narrative report built with custom charts.',
@@ -1147,6 +1234,242 @@ ${(activeStory.recommendations || []).map((rec, i) => `${i + 1}. ${rec}`).join('
                   )}
                 </div>
               </div>
+
+              {/* التقرير الحيّ: ماذا تغيّر في البيانات منذ توليد التقرير. */}
+              {activeStory && (
+                <div id="report-live-panel" className="border border-[var(--cds-border-subtle)] bg-[var(--cds-layer-01)] p-4 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <Clock className="w-4 h-4 text-[#33b1ff]" />
+                      <h3 className="text-xs font-mono font-bold uppercase tracking-wider text-[var(--cds-text-01)]">
+                        {isAr ? 'التقرير الحيّ — ما تغيّر' : 'Live Report — What Changed'}
+                      </h3>
+                      <span className="text-[10px] font-mono px-1.5 py-0.5 border border-[#33b1ff]/40 text-[#33b1ff]">
+                        {isAr ? 'حيّ' : 'LIVE'}
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        onClick={refreshLiveData}
+                        className="carbon-btn-secondary text-[11px] font-mono font-bold gap-1.5"
+                        id="report-live-refresh"
+                        title={isAr ? 'أعد تحميل صفوف المجموعة ثم احسب الفروق' : 'Reload dataset rows, then recompute the diff'}
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" />
+                        <span>{isAr ? 'تحديث الآن' : 'Refresh'}</span>
+                      </button>
+                      {activeStory.dataBaseline && (
+                        <button
+                          onClick={captureLiveBaseline}
+                          className="carbon-btn-secondary text-[11px] font-mono font-bold gap-1.5"
+                          title={isAr ? 'اعتبر البيانات الحالية نقطة البداية للمقارنة' : 'Treat current data as the new comparison baseline'}
+                        >
+                          <RotateCcw className="w-3.5 h-3.5" />
+                          <span>{isAr ? 'أساس جديد' : 'New baseline'}</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {liveDiff ? (
+                    !liveDiff.hasChanges ? (
+                      <p className="text-[11px] font-mono text-[#42be65]">
+                        {isAr
+                          ? `لا تغييرات في البيانات منذ ${new Date(liveDiff.capturedAt).toLocaleString('ar')} — التقرير مطابق لبياناته (عدد الصفوف: ${liveDiff.rowCountNow.toLocaleString('en-US')}).`
+                          : `No data changes since ${new Date(liveDiff.capturedAt).toLocaleString('en')} — the report still matches its dataset (${liveDiff.rowCountNow.toLocaleString('en-US')} rows).`}
+                      </p>
+                    ) : (
+                      <>
+                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                          <div className="bg-[var(--cds-layer-02)] border border-[var(--cds-border-subtle)] px-3 py-2">
+                            <span className="block text-[10px] font-mono text-[var(--cds-text-03)]">{isAr ? 'الصفوف' : 'Rows'}</span>
+                            <span className="text-xs font-bold text-[var(--cds-text-01)]">{fmtLive(liveDiff.rowCountBefore)} → {fmtLive(liveDiff.rowCountNow)}</span>
+                            <span dir="ltr" className={`ms-2 text-[10px] font-mono ${liveDiff.rowsDelta > 0 ? 'text-[#42be65]' : 'text-[#ff8389]'}`}>{signedLive(liveDiff.rowsDelta)}</span>
+                          </div>
+                          <div className="bg-[var(--cds-layer-02)] border border-[var(--cds-border-subtle)] px-3 py-2">
+                            <span className="block text-[10px] font-mono text-[var(--cds-text-03)]">{isAr ? 'أعمدة أُضيفت' : 'Columns added'}</span>
+                            <span className="text-xs font-bold text-[var(--cds-text-01)]">{liveDiff.addedColumns.length}</span>
+                          </div>
+                          <div className="bg-[var(--cds-layer-02)] border border-[var(--cds-border-subtle)] px-3 py-2">
+                            <span className="block text-[10px] font-mono text-[var(--cds-text-03)]">{isAr ? 'أعمدة حُذفت' : 'Columns removed'}</span>
+                            <span className="text-xs font-bold text-[var(--cds-text-01)]">{liveDiff.removedColumns.length}</span>
+                          </div>
+                          <div className="bg-[var(--cds-layer-02)] border border-[var(--cds-border-subtle)] px-3 py-2">
+                            <span className="block text-[10px] font-mono text-[var(--cds-text-03)]">{isAr ? 'مجاميع تغيّرت' : 'Totals changed'}</span>
+                            <span className="text-xs font-bold text-[var(--cds-text-01)]">{liveDiff.metrics.filter(m => m.delta !== 0).length}</span>
+                          </div>
+                        </div>
+
+                        {(liveDiff.addedColumns.length > 0 || liveDiff.removedColumns.length > 0) && (
+                          <p className="text-[10px] font-mono text-[var(--cds-text-03)]">
+                            {liveDiff.addedColumns.length > 0 && <span className="me-3 text-[#42be65]">+ {liveDiff.addedColumns.join(', ')}</span>}
+                            {liveDiff.removedColumns.length > 0 && <span className="text-[#ff8389]">− {liveDiff.removedColumns.join(', ')}</span>}
+                          </p>
+                        )}
+
+                        {liveDiff.metrics.some(metric => metric.delta !== 0) && (
+                          <div className="overflow-x-auto">
+                            <table className="w-full text-[11px] font-mono">
+                              <thead>
+                                <tr className="text-[var(--cds-text-03)] border-b border-[var(--cds-border-subtle)]">
+                                  <th className="text-start py-1 pe-3">{isAr ? 'المجموع' : 'Total'}</th>
+                                  <th className="text-start py-1 pe-3">{isAr ? 'وقت التوليد' : 'At generation'}</th>
+                                  <th className="text-start py-1 pe-3">{isAr ? 'الآن' : 'Now'}</th>
+                                  <th className="text-start py-1 pe-3">{isAr ? 'الفرق' : 'Delta'}</th>
+                                  <th className="text-start py-1">%</th>
+                                </tr>
+                              </thead>
+                              <tbody>
+                                {liveDiff.metrics.filter(metric => metric.delta !== 0).map(metric => (
+                                  <tr key={metric.column} className="border-b border-[var(--cds-border-subtle)]/60 text-[var(--cds-text-01)]">
+                                    <td className="py-1 pe-3">{metric.column}</td>
+                                    <td className="py-1 pe-3">{fmtLive(metric.before)}</td>
+                                    <td className="py-1 pe-3">{fmtLive(metric.after)}</td>
+                                    <td dir="ltr" className={`py-1 pe-3 ${metric.delta > 0 ? 'text-[#42be65]' : 'text-[#ff8389]'}`}>{signedLive(metric.delta)}</td>
+                                    <td dir="ltr" className={`py-1 ${metric.delta > 0 ? 'text-[#42be65]' : 'text-[#ff8389]'}`}>
+                                      {metric.pct === null ? '—' : `${signedLive(Number(metric.pct.toFixed(1)))}%`}
+                                    </td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          </div>
+                        )}
+
+                        {liveDiff.groups.length > 0 && (
+                          <div className="space-y-1">
+                            <span className="text-[10px] font-mono text-[var(--cds-text-03)]">
+                              {isAr ? 'تغيّر توزيع الفئات' : 'Category distribution changes'}
+                            </span>
+                            {liveDiff.groups.map(group => (
+                              <div key={group.column} className="flex flex-wrap items-center gap-1.5 text-[10px] font-mono">
+                                <span className="text-[var(--cds-text-02)]">{group.column}:</span>
+                                {group.changes.slice(0, 8).map(change => (
+                                  <span
+                                    key={change.key}
+                                    className={`px-1.5 py-0.5 border ${change.delta > 0 ? 'border-[#42be65]/40 text-[#42be65]' : 'border-[#ff8389]/40 text-[#ff8389]'} border-[var(--cds-border-subtle)]`}
+                                  >
+                                    {change.key} {change.delta > 0 ? '+' : ''}{change.delta}
+                                  </span>
+                                ))}
+                              </div>
+                            ))}
+                          </div>
+                        )}
+
+                        <p className="text-[10px] leading-relaxed text-[var(--cds-text-03)]">
+                          {isAr
+                            ? 'التغيير في البيانات لا يُعاد كتابة نص التقرير تلقائيًا؛ راجع الفصل المتأثر أو أعد التوليد ليأخذ التقرير الأرقام الجديدة.'
+                            : 'Data changes do not rewrite the narrative automatically; revisit the affected chapter or regenerate so the report adopts the new numbers.'}
+                        </p>
+                      </>
+                    )
+                  ) : (
+                    <div className="space-y-2">
+                      <p className="text-[11px] leading-relaxed text-[var(--cds-text-02)]">
+                        {storyDatasetMismatch
+                          ? (isAr
+                              ? `هذا التقرير يخص مجموعة «${activeStory.datasetName || activeStory.datasetId}» وليس المجموعة النشطة — افتح مجموعته لمقارنة ما تغيّر.`
+                              : `This report belongs to “${activeStory.datasetName || activeStory.datasetId}”, not the active dataset — open its dataset to compare changes.`)
+                          : activeStory.dataBaseline
+                            ? (isAr ? 'صفوف المجموعة غير محمّلة في هذه الصفحة، لذلك لا يمكن حساب الفروق الآن.' : 'Dataset rows are not loaded on this page, so the diff cannot be computed right now.')
+                            : (isAr ? 'لم يُلتقط أساس لهذا التقرير (أُنشئ قبل إضافة التتبّع أو بواسطة المساعد). التقط أساسًا الآن لتبدأ مقارنة أي تحديث لاحق للمجموعة.' : 'This report has no baseline (created before tracking, or by the assistant). Capture one now to compare later dataset updates.')}
+                      </p>
+                      {!activeStory.dataBaseline && !storyDatasetMismatch && (
+                        <button
+                          onClick={captureLiveBaseline}
+                          className="carbon-btn-secondary text-[11px] font-mono font-bold gap-1.5"
+                          id="report-live-capture"
+                        >
+                          <Clock className="w-3.5 h-3.5" />
+                          <span>{isAr ? 'التقاط أساس للمقارنة' : 'Capture baseline'}</span>
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* التحقق الرقمي: لا يقول «التقرير صحيح»، بل يقول أي أرقام له أصل
+                  محسوب في صفوف المجموعة وأيها يحتاج مراجعة قبل النشر. */}
+              {grounding && (
+                <div
+                  id="report-grounding-panel"
+                  className={`border p-4 space-y-2.5 ${
+                    grounding.unsupported.length > 0
+                      ? 'border-[#f1c21b]/60 bg-[#f1c21b]/5'
+                      : 'border-[#24a148]/50 bg-[#24a148]/5'
+                  }`}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <ShieldCheck className={`w-4 h-4 ${grounding.unsupported.length ? 'text-[#f1c21b]' : 'text-[#42be65]'}`} />
+                      <h3 className="text-xs font-mono font-bold uppercase tracking-wider text-[var(--cds-text-01)]">
+                        {isAr ? 'التحقق الرقمي للسرد' : 'Narrative Number Check'}
+                      </h3>
+                      <span className="text-[10px] font-mono px-1.5 py-0.5 border border-[var(--cds-border-subtle)] text-[var(--cds-text-03)]">
+                        {isAr ? 'فحص آلي' : 'AUTOMATED'}
+                      </span>
+                    </div>
+                    <span className="text-[11px] font-mono text-[var(--cds-text-02)]">
+                      <strong className="text-[var(--cds-text-01)]">{grounding.supported}</strong>
+                      {' / '}
+                      {grounding.checked} {isAr ? 'مسندة' : 'supported'}
+                    </span>
+                  </div>
+
+                  <div className="h-1 w-full bg-[var(--cds-layer-01)] border border-[var(--cds-border-subtle)]">
+                    <div
+                      className={`h-full ${grounding.unsupported.length ? 'bg-[#f1c21b]' : 'bg-[#24a148]'}`}
+                      style={{ width: `${grounding.checked ? Math.round((grounding.supported / grounding.checked) * 100) : 0}%` }}
+                    />
+                  </div>
+
+                  <p className="text-[11px] leading-relaxed text-[var(--cds-text-02)]">
+                    {isAr
+                      ? `قُورنت الأرقام بحسابات المجموعة (عدد الصفوف: ${grounding.rowsUsed.toLocaleString()}) — جمع، متوسط، وسيط، أدنى/أقصى، أحجام مجموعات وحصصها. المطابقة تعني أن الرقم موجود في حساباتك، لا أن الجملة التي ورد فيها صحيحة.`
+                      : `Numbers were compared against computations over ${grounding.rowsUsed.toLocaleString()} rows (sum, mean, median, min/max, group counts and shares). A match means the number exists in your data, not that the sentence using it is correct.`}
+                  </p>
+
+                  {grounding.unsupported.length > 0 ? (
+                    <div className="space-y-1 max-h-44 overflow-y-auto pr-1">
+                      <span className="text-[10px] font-mono uppercase tracking-wider text-[#f1c21b]">
+                        {isAr ? 'أرقام بلا أصل في الحسابات — راجعها قبل النشر:' : 'Numbers with no computed origin — review before publishing:'}
+                      </span>
+                      {grounding.unsupported.map((flag, i) => (
+                        <div
+                          key={`${flag.chapterIndex}-${flag.raw}-${i}`}
+                          className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 bg-[var(--cds-layer-01)] border border-[var(--cds-border-subtle)] px-2 py-1.5"
+                        >
+                          <span className="text-[11px] font-mono font-bold text-[#f1c21b]">
+                            {flag.raw}{flag.percent ? '%' : ''}
+                          </span>
+                          <span className="text-[10px] font-mono text-[var(--cds-text-03)]">{flag.chapter}</span>
+                          <span className="text-[10px] text-[var(--cds-text-03)] truncate max-w-full" title={flag.context}>
+                            …{flag.context}…
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <p className="text-[11px] font-mono text-[#42be65]">
+                      {isAr ? 'كل رقم في السرد وُجد في حسابات المجموعة.' : 'Every number in the narrative was found in the dataset computations.'}
+                    </p>
+                  )}
+                </div>
+              )}
+
+              {!grounding && activeStory && (
+                <p className="text-[11px] font-mono text-[var(--cds-text-03)] border border-dashed border-[var(--cds-border-subtle)] px-3 py-2">
+                  {storyDatasetMismatch
+                    ? (isAr
+                        ? 'لم يُجرَ التحقق الرقمي: التقرير يخص مجموعة أخرى غير النشطة.'
+                        : 'Number check did not run: this report belongs to a different dataset.')
+                    : (isAr
+                        ? 'لم يُجرَ التحقق الرقمي: صفوف المجموعة غير محمّلة في هذه الصفحة.'
+                        : 'Number check did not run: dataset rows are not loaded on this page.')}
+                </p>
+              )}
 
               {/* View Mode 1: Scrollytelling Mode */}
               {viewMode === 'scrolly' && (

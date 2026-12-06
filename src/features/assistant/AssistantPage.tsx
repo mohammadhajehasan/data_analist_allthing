@@ -1,6 +1,7 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { parseAssistantActions } from '../../utils/assistantActions';
 import { buildDashboardFromAgent, buildStoryFromAgentReport, selectAgentActions } from '../../utils/assistantDashboard';
+import { applyReportEdit } from '../../utils/assistantReportEdit';
 import { useApp } from '../../context/AppContext';
 import { checkAiAccess, aiAccessBlockMessage, fetchServerAiProviders, aiAuthHeaders } from '../../utils/aiAccessGuard';
 import { ChatMessage, DataStory } from '../../types';
@@ -30,6 +31,7 @@ export const AssistantPage: React.FC = () => {
     language,
     t,
     saveDataStory,
+    dataStories,
     saveDashboard,
     setActiveDashboardId,
     setActiveTab,
@@ -98,6 +100,10 @@ export const AssistantPage: React.FC = () => {
       return;
     }
     const activeProviderConf = aiSettings.providers[aiSettings.activeProvider] || ({} as any);
+    // «أحدث تقرير» يعني الأحدث توليدًا، لا أول عنصر في المصفوفة (الترتيب غير مضمون).
+    const latestReport: DataStory | null = [...(dataStories || [])].sort(
+      (a, b) => new Date(b.generatedAt).getTime() - new Date(a.generatedAt).getTime(),
+    )[0] || null;
 
       const res = await fetch('/api/assistant/chat', {
         method: 'POST',
@@ -117,6 +123,16 @@ export const AssistantPage: React.FC = () => {
           } : null,
           activeView: activeTab,
           activeDashboardContext: activeDashboard ? { name: activeDashboard.name, widgets: activeDashboard.widgets.map(w => w.title) } : null,
+          // أحدث تقرير محفوظ يُمرّر كسياق ليستطيع المساعد تعديله بدقة،
+          // وليس فقط إنشاء تقرير جديد من الصفر.
+          activeReportContext: latestReport ? {
+            title: latestReport.titleAr || latestReport.title,
+            executiveSummary: latestReport.executiveSummaryAr || latestReport.executiveSummary,
+            sections: (latestReport.chapters || latestReport.sections || []).map((chapter, index) => ({
+              index,
+              title: chapter.titleAr || chapter.title,
+            })),
+          } : null,
           language,
         }),
       });
@@ -190,6 +206,24 @@ export const AssistantPage: React.FC = () => {
                   : 'The reply had no title or narrative sections, so no empty report was saved.',
               );
             }
+          }
+        }
+
+        if (selection.edit) {
+          // تعديل تقرير قائم: يُطبّق على أحدث تقرير محفوظ، ولا يستبدله بتقرير جديد.
+          const editResult = applyReportEdit(latestReport, selection.edit.edit ?? selection.edit, lang === 'ar');
+          if (editResult.story) {
+            saveDataStory(editResult.story);
+            toast({
+              title: lang === 'ar' ? 'تم تحديث التقرير' : 'Report Updated',
+              description: editResult.message,
+              variant: 'success',
+            });
+          } else {
+            toast.warning(
+              lang === 'ar' ? 'لم يُعدّل التقرير' : 'Report Not Updated',
+              editResult.message,
+            );
           }
         }
 

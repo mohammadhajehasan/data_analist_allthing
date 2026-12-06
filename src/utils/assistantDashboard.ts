@@ -334,6 +334,8 @@ export function buildStoryFromAgentReport(
 
 export interface SelectedAgentActions {
   report: any | null;
+  /** إجراء UPDATE_REPORT: تعديل تقرير محفوظ بدل إنشاء تقرير جديد. */
+  edit: any | null;
   dashboard: any | null;
   navigateTab: string | null;
   /** Action kinds that were emitted but are not executable (reported, not run). */
@@ -346,7 +348,7 @@ export interface SelectedAgentActions {
  * of them would create duplicate dashboards.
  */
 export function selectAgentActions(actions: Array<Record<string, any>>): SelectedAgentActions {
-  const result: SelectedAgentActions = { report: null, dashboard: null, navigateTab: null, ignored: [] };
+  const result: SelectedAgentActions = { report: null, edit: null, dashboard: null, navigateTab: null, ignored: [] };
   (actions || []).forEach(action => {
     if (!action || typeof action !== 'object') return;
     const kind = String(action.action || '');
@@ -356,6 +358,10 @@ export function selectAgentActions(actions: Array<Record<string, any>>): Selecte
     }
     if (kind === 'CREATE_REPORT') {
       if (!result.report) result.report = action;
+      return;
+    }
+    if (kind === 'UPDATE_REPORT') {
+      if (!result.edit) result.edit = action;
       return;
     }
     if (kind === 'NAVIGATE') {

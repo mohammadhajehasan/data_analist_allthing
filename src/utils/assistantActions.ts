@@ -7,7 +7,7 @@
  * inline; it lives here now so it can be unit-tested across providers.
  */
 
-export type AssistantActionKind = 'CREATE_REPORT' | 'CREATE_DASHBOARD' | 'NAVIGATE' | 'unknown' | 'none';
+export type AssistantActionKind = 'CREATE_REPORT' | 'UPDATE_REPORT' | 'CREATE_DASHBOARD' | 'NAVIGATE' | 'unknown' | 'none';
 
 export interface AssistantAction {
   action?: string;
@@ -127,7 +127,7 @@ export function validateAssistantAction(action: AssistantAction | null): Assista
     return { kind: 'none', valid: false, errors: ['not-an-object'], warnings };
   }
 
-  const kind = (['CREATE_REPORT', 'CREATE_DASHBOARD', 'NAVIGATE'].includes(action.action)
+  const kind = (['CREATE_REPORT', 'UPDATE_REPORT', 'CREATE_DASHBOARD', 'NAVIGATE'].includes(action.action)
     ? action.action
     : 'unknown') as AssistantActionKind;
 
@@ -164,6 +164,48 @@ export function validateAssistantAction(action: AssistantAction | null): Assista
           if (!isNonEmptyString(w.yAxis)) warnings.push(`widget-${i}-missing-yAxis`);
         }
       });
+    }
+  }
+
+  if (kind === 'UPDATE_REPORT') {
+    // تعديل تقرير قائم: يتحقق من الحد الأدنى اللازم لكل نمط تعديل قبل تنفيذه،
+    // حتى لا يمسح ردٌّ ناقص فصلًا أو ملخصًا بلا بديل.
+    const edit = action.edit;
+    if (!edit || typeof edit !== 'object' || Array.isArray(edit)) {
+      errors.push('missing-edit');
+      return { kind, valid: false, errors, warnings };
+    }
+    const modes = ['replace_summary', 'replace_section', 'append_section', 'remove_section', 'set_recommendations'];
+    const mode = String(edit.mode || '');
+    if (!modes.includes(mode)) {
+      errors.push(`unknown-edit-mode:${mode || 'none'}`);
+      return { kind, valid: false, errors, warnings };
+    }
+    if (mode === 'replace_summary') {
+      if (!isNonEmptyString(edit.executiveSummary) && !isNonEmptyString(edit.executiveSummaryAr)) {
+        errors.push('missing-executiveSummary');
+      }
+    } else if (mode === 'set_recommendations') {
+      const list = Array.isArray(edit.recommendationsAr) ? edit.recommendationsAr : edit.recommendations;
+      if (!Array.isArray(list) || list.length === 0) errors.push('missing-recommendations');
+      else if (list.some((item: any) => !isNonEmptyString(item))) warnings.push('recommendation-not-string');
+    } else {
+      if (mode !== 'append_section' && !Number.isInteger(edit.sectionIndex)) {
+        errors.push('missing-sectionIndex');
+      }
+      if (mode === 'replace_section' || mode === 'append_section') {
+        const section = edit.section;
+        if (!section || typeof section !== 'object' || Array.isArray(section)) {
+          errors.push('missing-section');
+        } else {
+          if (!isNonEmptyString(section.narrative) && !isNonEmptyString(section.narrativeAr)) {
+            errors.push('section-narrative-empty');
+          }
+          if (mode === 'append_section' && !isNonEmptyString(section.title) && !isNonEmptyString(section.titleAr)) {
+            errors.push('section-title-empty');
+          }
+        }
+      }
     }
   }
 
