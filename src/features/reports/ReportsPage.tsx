@@ -115,6 +115,8 @@ export const ReportsPage: React.FC = () => {
     setActiveDataset,
     setActiveDatasetId,
      aiSettings,
+    availableAIModels,
+    refreshCloudModels,
     user,
     workspace,
     dataStories,
@@ -136,6 +138,9 @@ export const ReportsPage: React.FC = () => {
   // Story generation state & parameters
   const [selectedProvider, setSelectedProvider] = useState<string>(aiSettings?.activeProvider || 'gemini');
   const [selectedModel, setSelectedModel] = useState<string>(aiSettings?.activeModel || 'gemini-3.8-flash');
+  // رسوم تُستورد من لوحات التحكم وتُضمَّن في قصة الذكاء الاصطناعي (مفاتيح `dashboardId||widgetId`)
+  const [pinnedCharts, setPinnedCharts] = useState<string[]>([]);
+  const [modelsRefreshing, setModelsRefreshing] = useState(false);
   const [installedOllamaModels, setInstalledOllamaModels] = useState<string[]>([]);
   const [ollamaModelsLoading, setOllamaModelsLoading] = useState(false);
   const [ollamaModelsError, setOllamaModelsError] = useState('');
@@ -199,9 +204,33 @@ export const ReportsPage: React.FC = () => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedProvider, language]);
 
+  // نماذج السحابة تأتي من اكتشاف المزوّد بمفتاح الحساب (availableAIModels تحمل
+  // discoveredModels المحفوظة بعد آخر جلب)، والقائمة الثابتة احتياط فقط حين لم
+  // يُكتشف شيء بعد — لا قائمة نماذج مجمّدة تمنع اختيار نموذج متاح فعلًا.
+  // المزوّدون الموجودون في إعدادات الحساب يظهرون هنا أيضًا (خادم خاص/FreeLLMAPI)
+  // بدل قائمة ثابتة تخفي مزوّدًا ضبط المستخدم مفتاحه فعلًا.
+  const providerOptions = useMemo(() => {
+    const base = PROVIDER_OPTIONS.map(p => ({ id: p.id, name: p.name }));
+    const extras: Array<{ id: string; name: string }> = [];
+    for (const id of ['custom_openai', 'freellmapi']) {
+      const cfg = (aiSettings?.providers as any)?.[id];
+      if (cfg && !base.some(option => option.id === id)) {
+        extras.push({ id, name: cfg.nameAr || cfg.name || id });
+      }
+    }
+    return [...base, ...extras];
+  }, [aiSettings?.providers]);
+
+  const staticProviderModels = PROVIDER_OPTIONS.find(p => p.id === selectedProvider)?.models || [];
+  const discoveredProviderModels = useMemo(
+    () => availableAIModels
+      .filter(m => m.provider === selectedProvider)
+      .map(m => ({ id: m.id, name: m.name })),
+    [availableAIModels, selectedProvider],
+  );
   const modelsForProvider = selectedProvider === 'ollama'
     ? installedOllamaModels.map(name => ({ id: `ollama/${name}`, name }))
-    : (PROVIDER_OPTIONS.find(p => p.id === selectedProvider)?.models || []);
+    : (discoveredProviderModels.length > 0 ? discoveredProviderModels : staticProviderModels);
   // Local generation is impossible without a pulled model — say so instead of
   // sending a request that the daemon answers with 404.
   const ollamaWithoutModel = selectedProvider === 'ollama' && modelsForProvider.length === 0;
@@ -280,6 +309,36 @@ export const ReportsPage: React.FC = () => {
     };
   }, [activeStory]);
 
+  // جلب نماذج المزوّد فعليًا بمفتاحه المحفوظ (أو بمفتاح البيئة) ثم الظهور في القائمة.
+  const handleRefreshModels = async () => {
+    if (selectedProvider === 'ollama') return;
+    setModelsRefreshing(true);
+    try {
+      const found = await refreshCloudModels(
+        selectedProvider as any,
+        undefined,
+        aiSettings?.providers?.[selectedProvider as any]?.endpointUrl,
+      );
+      toast({
+        title: found.length > 0
+          ? (isAr ? 'تم جلب نماذج المزوّد' : 'Provider models loaded')
+          : (isAr ? 'لم تُعد النماذج أي نموذج' : 'No models returned'),
+        description: found.length > 0
+          ? (isAr ? `${found.length} نموذجًا متاحًا لهذا الحساب — القائمة أعلاه محدّثة.` : `${found.length} models available to this account — the list above is refreshed.`)
+          : (isAr ? 'تحقق من مفتاح المزوّد في إعدادات النماذج، ومن الاتصال بالشبكة.' : 'Check the provider key in model settings and the network connection.'),
+        variant: found.length > 0 ? 'success' : 'warning',
+      });
+    } catch (err: any) {
+      toast({
+        title: isAr ? 'تعذّر جلب النماذج' : 'Could not load models',
+        description: err?.message || (isAr ? 'فشل الاتصال بالمزوّد.' : 'Provider request failed.'),
+        variant: 'error',
+      });
+    } finally {
+      setModelsRefreshing(false);
+    }
+  };
+
   const handleGenerateStory = async () => {
     // حارس: لا توجد مجموعة بيانات نشطة — التوليد يحتاج بيانات حقيقية
     if (!activeDataset) {
@@ -332,6 +391,29 @@ export const ReportsPage: React.FC = () => {
         : datasetForStory.data;
       const storyDataset = { ...datasetForStory, data: rowsForStory };
 
+      // الرسوم المثبّتة من لوحات التحكم تُعاد حساب سلاسلها من نفس الصفوف (لا نسخ
+      // أرقام محفوظة)، ثم يضمّها الخادم فصلًا مستقلًا في القصة المولّدة.
+      const pinnedChartPayload = pinnedCharts
+        .map(encoded => {
+          const [dashboardId, widgetId] = encoded.split('||');
+          const dashboard = (dashboards || []).find(d => d.id === dashboardId);
+          const widget = dashboard?.widgets?.find(w => w.id === widgetId);
+          if (!dashboard || !widget) return null;
+          const imported = buildChapterChartFromWidget(widget, dashboard, datasetForStory.data || [], language);
+          if (!imported) return null;
+          return {
+            title: widget.titleAr || widget.title,
+            titleAr: widget.titleAr || widget.title,
+            chartType: imported.chartType,
+            chartData: imported.chartData,
+            xAxis: imported.xAxis,
+            yAxis: imported.yAxis,
+            chartExplanation: imported.explanation,
+            chartExplanationAr: imported.explanationAr,
+          };
+        })
+        .filter(Boolean);
+
       const res = await fetch('/api/datastory/generate', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...aiAuthHeaders() },
@@ -343,6 +425,7 @@ export const ReportsPage: React.FC = () => {
           focusAngle: selectedFocus,
           tone: selectedTone,
           endpointUrl: aiSettings?.providers?.[selectedProvider as any]?.endpointUrl,
+          pinnedCharts: pinnedChartPayload,
         }),
       });
 
@@ -907,7 +990,7 @@ ${(activeStory.recommendations || []).map((rec, i) => `${i + 1}. ${rec}`).join('
                   onChange={e => setSelectedProvider(e.target.value)}
                   className="w-full bg-[var(--cds-layer-01)] border border-[var(--cds-border-strong)] text-[var(--cds-text-01)] text-xs font-mono px-2.5 py-2 focus:border-[var(--cds-interactive-01)] focus:outline-none"
                 >
-                  {PROVIDER_OPTIONS.map(p => (
+                  {providerOptions.map(p => (
                     <option key={p.id} value={p.id}>
                       {p.name}
                     </option>
@@ -940,6 +1023,17 @@ ${(activeStory.recommendations || []).map((rec, i) => `${i + 1}. ${rec}`).join('
                 </select>
                 {selectedProvider === 'ollama' && ollamaModelsError && (
                   <p className="mt-1 text-[10px] font-mono text-[#ff8389] leading-tight">{ollamaModelsError}</p>
+                )}
+                {selectedProvider !== 'ollama' && (
+                  <button
+                    type="button"
+                    onClick={handleRefreshModels}
+                    disabled={modelsRefreshing}
+                    className="mt-1 inline-flex items-center gap-1 text-[10px] font-mono text-[#78a9ff] hover:underline disabled:opacity-50"
+                  >
+                    <RefreshCw className={`w-3 h-3 ${modelsRefreshing ? 'animate-spin' : ''}`} />
+                    {isAr ? 'جلب نماذج المزوّد بمفتاح الحساب' : 'Fetch models with this account key'}
+                  </button>
                 )}
               </div>
 
@@ -978,6 +1072,40 @@ ${(activeStory.recommendations || []).map((rec, i) => `${i + 1}. ${rec}`).join('
                   ))}
                 </select>
               </div>
+            </div>
+
+            {/* استيراد رسوم من لوحات التحكم التفاعلية إلى قصة الذكاء الاصطناعي */}
+            <div className="mt-4 pt-3 border-t border-[var(--cds-border-subtle)] space-y-2">
+              <span className="block text-[11px] font-mono font-bold text-[var(--cds-text-02)] uppercase tracking-wider">
+                {isAr ? 'رسوم من لوحات التحكم تُضمَّن في القصة (اختياري)' : 'Dashboard charts to include in the story (optional)'}
+              </span>
+              {importableCharts.length === 0 ? (
+                <p className="text-[10px] font-mono text-[var(--cds-text-03)] leading-relaxed">
+                  {isAr
+                    ? 'لا توجد عناصر رسم في لوحاتك مبنية على هذه المجموعة. أضف عنصر رسم (أعمدة/خطوط/مناطق/دائري) إلى لوحة تحكم على نفس المجموعة ثم عد إلى هنا.'
+                    : 'No chart widget on your dashboards uses this dataset. Add a bar/line/area/pie widget to a dashboard built on this dataset, then come back.'}
+                </p>
+              ) : (
+                <div className="flex flex-wrap gap-1.5">
+                  {importableCharts.map(group => group.widgets.map(widget => {
+                    const key = `${group.id}||${widget.id}`;
+                    const on = pinnedCharts.includes(key);
+                    return (
+                      <button
+                        key={key}
+                        type="button"
+                        onClick={() => setPinnedCharts(prev => (on ? prev.filter(k => k !== key) : [...prev, key]))}
+                        title={`${group.name} — ${widget.titleAr || widget.title}`}
+                        className={`px-2 py-1 text-[10px] font-mono border transition-colors ${on
+                          ? 'bg-[var(--cds-interactive-01)] text-white border-[var(--cds-interactive-01)]'
+                          : 'bg-[var(--cds-layer-01)] text-[var(--cds-text-02)] border-[var(--cds-border-subtle)] hover:border-[var(--cds-border-strong)]'}`}
+                      >
+                        {on ? '✓ ' : '+ '}{widget.titleAr || widget.title}
+                      </button>
+                    );
+                  }))}
+                </div>
+              )}
             </div>
 
             {/* Ingestion Dataset Switcher Row */}
@@ -1046,9 +1174,24 @@ ${(activeStory.recommendations || []).map((rec, i) => `${i + 1}. ${rec}`).join('
                     {isAr ? 'كتابة التقرير يدويًا (بدون ذكاء اصطناعي)' : 'Manual Narrative Composer'}
                   </h3>
                 </div>
-                <span className="text-[11px] font-mono text-[var(--cds-text-03)]">
-                  Dataset: <strong className="text-[var(--cds-text-01)]">{activeDataset?.name}</strong>
-                </span>
+                {/* المجموعة مرتبطة بالقصة ومحفوظة معها — وتُبدّل من هنا أيضًا */}
+                <label className="flex items-center gap-2 text-[11px] font-mono text-[var(--cds-text-03)]">
+                  {isAr ? 'المجموعة:' : 'Dataset:'}
+                  <select
+                    value={activeDataset?.id || ''}
+                    onChange={e => {
+                      const found = datasets.find(d => d.id === e.target.value);
+                      if (found) setActiveDataset(found);
+                    }}
+                    className="bg-[var(--cds-layer-01)] border border-[var(--cds-border-strong)] text-[var(--cds-text-01)] text-[11px] font-mono px-2 py-1 focus:border-[var(--cds-interactive-01)] focus:outline-none"
+                  >
+                    {datasets.map(d => (
+                      <option key={d.id} value={d.id}>
+                        {d.name} ({d.rowCount} {isAr ? 'سجل' : 'rows'})
+                      </option>
+                    ))}
+                  </select>
+                </label>
               </div>
 
               {/* Story header fields */}
@@ -1150,8 +1293,16 @@ ${(activeStory.recommendations || []).map((rec, i) => `${i + 1}. ${rec}`).join('
                     />
 
                     {/* Import a chart that already exists on a dashboard */}
-                    {importableCharts.length > 0 && (
-                      <div className="space-y-1">
+                    <div className="space-y-1">
+                      {importableCharts.length === 0 && (
+                        <p className="text-[10px] font-mono text-[var(--cds-text-03)] leading-relaxed">
+                          {isAr
+                            ? 'لا يوجد رسم بعد في لوحات التحكم على هذه المجموعة — أضف عنصر رسم في لوحة تفاعلية ليظهر هنا للاستيراد.'
+                            : 'No dashboard chart uses this dataset yet — add a chart widget to a dashboard and it will appear here.'}
+                        </p>
+                      )}
+                      {importableCharts.length > 0 && (
+                        <>
                         <select
                           value=""
                           onChange={e => { if (e.target.value) importChartFromWidget(idx, e.target.value); }}
@@ -1177,8 +1328,9 @@ ${(activeStory.recommendations || []).map((rec, i) => `${i + 1}. ${rec}`).join('
                               : `Imported from dashboard: ${ch.chartConfig.title}`}
                           </p>
                         )}
-                      </div>
-                    )}
+                        </>
+                      )}
+                    </div>
 
                     {/* Chart data rows */}
                     <div className="space-y-1">

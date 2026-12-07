@@ -26,6 +26,11 @@ const RENDERABLE_WIDGET_TYPES: Record<string, StoryChartKind> = {
   area: 'area',
   pie: 'pie',
   donut: 'pie',
+  // أنواع تُرسم في اللوحة كعلاقة «فئة × قيمة» — أقرب شكل في القصة هو أعمدة.
+  // بدونها كانت عناصر مثل الهرم/الشجرة/الرادار لا تظهر أصلًا في قائمة الاستيراد.
+  funnel: 'bar',
+  treemap: 'bar',
+  radar: 'bar',
 };
 
 /** نوع الرسم في القصة المقابل لعنصر اللوحة، أو null إذا لم يكن عنصر رسم. */

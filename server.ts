@@ -54,6 +54,7 @@ import { evaluateGate } from './server/analyst/piiGate';
 import { startAnalystMonitorScheduler } from './server/analyst/monitors';
 import { describeFreshness, loadDatasetSource } from './server/analyst/sources';
 import { shouldCaptureMemory } from './server/analyst/memoryCapture';
+import { buildDashboardChartChapters, numberChapters } from './server/analyst/dashboardChapters';
 import {
   asksForReport,
   hasCreateReportAction,
@@ -1919,6 +1920,11 @@ app.post('/api/ai/fetch-models', async (req, res) => {
   // مزوّدات محلية بلا مفتاح: Ollama/LM Studio وFreeLLMAPI.
   // حجبها بـ400 كان يمنع اكتشاف النماذج المحلية أصلاً.
   const KEYLESS_PROVIDERS = new Set(['freellmapi', 'ollama', 'lmstudio', 'local', 'vllm']);
+  // خادم متوافق مع OpenAI يعمل محليًا (vLLM / LM Studio / LocalAI) لا يشترط مفتاحًا؛
+  // رفضه هنا كان يمنع جلب نماذجه حتى وهو مضبوط في الإعدادات.
+  if (String(provider) === 'custom_openai' && String(endpointUrl || '').trim() && !apiKey) {
+    KEYLESS_PROVIDERS.add('custom_openai');
+  }
   if (!provider || (!apiKey && !KEYLESS_PROVIDERS.has(String(provider)))) {
     return res.status(400).json({ error: 'Provider and API key are required (no stored key found in browser or .env)' });
   }
@@ -2046,9 +2052,10 @@ app.post('/api/ai/fetch-models', async (req, res) => {
       }
 
       case 'custom_openai': {
-        const baseUrl = endpointUrl || 'http://localhost:8000/v1';
+        const baseUrl = String(endpointUrl || 'http://localhost:8000/v1').replace(/\/+$/, '');
         const response = await fetch(`${baseUrl}/models`, {
-          headers: { 'Authorization': `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
+          // خادم محلي بلا مفتاح لا يُرسَل له ترويسة مصادقة فارغة.
+          headers: { 'Content-Type': 'application/json', ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}) },
         });
         if (response.ok) {
           const data: any = await response.json();
@@ -2098,7 +2105,13 @@ app.post('/api/ai/fetch-models', async (req, res) => {
   } catch (err: any) {
     console.error('Model fetch error:', err);
     // 502 = تعذّر الوصول إلى مزوّد النماذج، وليس خللاً في طلب المستخدم.
-    res.status(502).json({ error: err.message || 'Failed to fetch models' });
+    // الرسالة تسمّي المزوّد والسبب بدل «fetch failed» المبهمة.
+    const reason = err?.cause?.code || err?.code || err?.message || 'network error';
+    res.status(502).json({
+      error: `تعذّر الوصول إلى واجهة نماذج المزوّد (${provider}): ${reason}`,
+      provider,
+      reason,
+    });
   }
 });
 
@@ -3550,6 +3563,9 @@ async function handleStoryGeneration(req: express.Request, res: express.Response
     tone = 'executive',
     endpointUrl,
     apiKey,
+    // رسوم مثبّتة من لوحات التحكم: سلاسلها محسوبة على العميل من نفس الصفوف،
+    // ويُضمّها الخادم فصولًا مستقلة في القصة المولّدة.
+    pinnedCharts = [],
   } = req.body;
   const isAr = language === 'ar';
   const startTime = Date.now();
@@ -3860,6 +3876,13 @@ Respond STRICTLY in valid JSON matching this schema:
         };
       });
 
+      // فصول الرسوم المثبّتة من لوحات التحكم — تُضاف لتسلسل القصة كما هي
+      // (لا يعيد النموذج كتابتها، فلا يفقد المستخدم الرسم الذي اختاره).
+      const chaptersWithDashboardCharts = numberChapters([
+        ...chapters,
+        ...buildDashboardChartChapters(pinnedCharts),
+      ]);
+
       const story = {
         id: `story-${Date.now()}`,
         datasetId: dataset?.id || 'dataset-1',
@@ -3872,8 +3895,8 @@ Respond STRICTLY in valid JSON matching this schema:
         executiveSummaryAr: data.executiveSummaryAr || data.executiveSummary || 'تحليل شامل للأنماط والفرص ومؤشرات الأداء.',
         focusAngle,
         tone,
-        chapters: chapters.length > 0 ? chapters : undefined,
-        sections: chapters, // backward compatibility
+        chapters: chaptersWithDashboardCharts.length > 0 ? chaptersWithDashboardCharts : undefined,
+        sections: chaptersWithDashboardCharts, // backward compatibility
         recommendations: Array.isArray(data.recommendations) ? data.recommendations : [
           'Capitalize on top revenue contributors with targeted campaigns.',
           'Address operational dispersion across lower-performing segments.',

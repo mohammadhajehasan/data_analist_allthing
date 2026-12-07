@@ -379,6 +379,16 @@ const DEFAULT_FLAGS: FeatureFlags = {
   FF_SQL_SANDBOX_STRICT: true,
 };
 
+/**
+ * هل التطبيق يعمل على نفس جهاز المستخدم (تطوير محلي)؟ الاكتشاف التلقائي لعنوان
+ * Ollama/الخادم المخصص المحلي لا ينجح إلا في هذه الحالة؛ على نسخة مستضافة يكون
+ * عنوان localhost هو عنوان الخادم السحابي وليس جهاز المستخدم.
+ */
+const isAppOnLoopback = (): boolean => {
+  if (typeof window === 'undefined') return false;
+  return /^(localhost|127\.0\.0\.1|\[::1\])$/i.test(window.location.hostname);
+};
+
 const AppContext = createContext<AppContextType | undefined>(undefined);
 
 export const AppProvider: React.FC<{
@@ -1166,13 +1176,21 @@ const refreshOllamaModels = async (): Promise<string[]> => {
       // المفتاح غير موجود في المتصفح: نكتفي ببصمة غير سرّية (وُجد مفتاح + تلميحه).
       const fingerprint = config.apiKeySet ? `saved:${config.apiKeyHint || ''}` : '';
       const keyChanged = fingerprint !== (lastDiscoveredKeys.current[providerId] ?? null);
-      // openrouter: الخادم قد يحمل المفتاح في .env؛ freellmapi: الموجّه المحلي يعمل بلا مفتاح موحّد.
-      const serverKeyProvider = providerId === 'openrouter' || providerId === 'freellmapi';
+      // openrouter: الخادم قد يحمل المفتاح في .env. FreeLLMAPI لا يُكتشف تلقائيًا
+      // بلا مفتاح: موجّهه المحلي (localhost:3001) غير موجود على الخادم المستضاف،
+      // فكان كل تحميل للصفحة يرسل طلبًا يفشل بـ502. الاكتشاف يبقى بزر الجلب.
+      const serverKeyProvider = providerId === 'openrouter';
+      // عنوان محلي لمزوّد مخصص لا يجديه الاكتشاف من خادم مستضاف (Render): الخادم
+      // لا يصل إلى localhost جهازك — فلا نرسل طلبًا يفشل في كل تحميل صفحة.
+      const localEndpointOnHostedApp = providerId === 'custom_openai'
+        && /\/\/(localhost|127\.0\.0\.1)/.test(config.endpointUrl || '')
+        && !isAppOnLoopback();
 
-      if ((fingerprint || serverKeyProvider) && keyChanged) {
+      if ((fingerprint || serverKeyProvider) && keyChanged && !localEndpointOnHostedApp) {
         lastDiscoveredKeys.current[providerId] = fingerprint;
         const timeoutId = setTimeout(() => {
-          refreshCloudModels(providerId, undefined, config.endpointUrl);
+          // اكتشاف تلقائي صامت: فشل الشبكة لا يظهر كخطأ غير معالَج في وحدة التحكم.
+          refreshCloudModels(providerId, undefined, config.endpointUrl).catch(() => {});
         }, 500);
         timeouts.push(timeoutId);
       }
@@ -1198,6 +1216,11 @@ const refreshOllamaModels = async (): Promise<string[]> => {
           body: JSON.stringify({ provider: providerId, endpointUrl }),
         });
         const data = await res.json();
+        if (!res.ok) {
+          // خطأ المزوّد الحقيقي (502 تعذّر الوصول مثلًا) يصل لصاحب الزر بدل رسالة
+          // «لم تُعد أي نموذج» المضلّلة.
+          throw new Error(data?.error || `تعذّر جلب النماذج (HTTP ${res.status})`);
+        }
         if (data.models) {
           // Persist discovered models to provider config so they appear in availableAIModels
           updateProviderConfig(providerId, {
@@ -1207,10 +1230,11 @@ const refreshOllamaModels = async (): Promise<string[]> => {
           });
           return data.models;
         }
+        return [];
       } catch (err) {
         console.error('Failed to fetch cloud models:', err);
+        throw err;
       }
-      return [];
 };
 
    // Auto-discover cloud models when API key is added/changed.
@@ -1222,14 +1246,19 @@ const refreshOllamaModels = async (): Promise<string[]> => {
     for (const providerId of cloudProviders) {
       const config = aiSettings.providers[providerId];
       const hasKey = Boolean(config.apiKeySet);
-      // openrouter/freellmapi: يُكتشفان حتى بلا مفتاح متصفح (مفتاح .env أو موجّه محلي بلا مفتاح).
-      const serverKeyProvider = providerId === 'openrouter' || providerId === 'freellmapi';
-      const needsDiscovery = (hasKey || serverKeyProvider) && (!config.discoveredModels || config.discoveredModels.length === 0);
+      // openrouter فقط: مفتاح .env على الخادم. FreeLLMAPI بلا مفتاح يفشل دائمًا على
+      // بيئة سحابية (localhost:3001)، فلا نطلبه تلقائيًا — زر «جلب النماذج» يكفي.
+      const serverKeyProvider = providerId === 'openrouter';
+      const needsDiscovery = (hasKey || serverKeyProvider)
+        && (!config.discoveredModels || config.discoveredModels.length === 0)
+        && !(providerId === 'custom_openai'
+          && /\/\/(localhost|127\.0\.0\.1)/.test(config.endpointUrl || '')
+          && !isAppOnLoopback());
 
       if (needsDiscovery) {
         // Debounce to avoid multiple rapid calls; اجمع كل المؤقتات بدل العودة من أول مزود.
         timeouts.push(setTimeout(() => {
-          refreshCloudModels(providerId, undefined, config.endpointUrl);
+          refreshCloudModels(providerId, undefined, config.endpointUrl).catch(() => {});
         }, 500));
       }
     }

@@ -56,42 +56,10 @@ export async function ollamaFetchWrapper(
     // fallback defaults
   }
 
-  // For localhost, try direct client-side fetch first to utilize the user's OLLAMA_ORIGINS="*" setup!
-  const isLocalhost = targetEndpoint.includes('localhost') || targetEndpoint.includes('127.0.0.1');
-  if (isLocalhost) {
-    try {
-      const directUrl = `${targetEndpoint}${targetPath}`;
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 2500); // 2.5s quick timeout for responsive fallback
-
-      const directRes = await fetch(directUrl, {
-        method: options.method || 'GET',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(options.headers || {}),
-        },
-        body: options.body,
-        signal: controller.signal,
-      });
-      clearTimeout(timeoutId);
-
-      if (directRes.ok) {
-        const data = await directRes.json();
-        return new Response(JSON.stringify({
-          success: true,
-          status: directRes.status,
-          data: data
-        }), {
-          status: 200,
-          headers: { 'Content-Type': 'application/json' }
-        });
-      }
-    } catch (e) {
-      // Direct client-side fetch to local daemon timed out or CORS restricted, silently route to backend proxy
-    }
-  }
-
-  // Fallback to route through backend proxy endpoint if direct call fails
+  // كل الاستدعاءات تمرّ عبر بروكسي الخادم فقط: المحاولة المباشرة من المتصفح إلى
+  // http://localhost:11434 تُطلق ERR_CONNECTION_REFUSED في وحدة التحكم على النسخة
+  // المستضافة (المتصفح ليس مكان تشغيل Ollama)، بينما البروكسي يفحص المصدر من الخادم.
+  // Route every call through the backend proxy; the browser never talks to localhost directly.
   let sessionToken: string | null = null;
   try { sessionToken = localStorage.getItem('carbon_auth_token'); } catch { /* بيئة بلا localStorage */ }
   return fetch('/api/proxy/ollama', {
