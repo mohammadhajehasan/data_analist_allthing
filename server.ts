@@ -15,6 +15,13 @@ import {
   getSessionIdleMsStored, invalidateIdleCache, type Role,
 } from './server/auth';
 import { setSetting, getSetting, APP_SETTING_KEYS } from './server/appSettings';
+import {
+  isAiKeyProvider,
+  listUserAiKeyFlags,
+  getUserAiKey,
+  setUserAiKey,
+  deleteUserAiKey,
+} from './server/aiProviderSecrets';
 import { getDbHealth, one as dbOne } from './server/turso';
 import { registerAnalystRoutes } from './server/analystRoutes';
 import { registerDecisionRoutes } from './server/decisionRoutes';
@@ -173,6 +180,34 @@ app.use((req, res, next) => {
   const isSafeReferer = !referer || !ownHost || referer.endsWith('.' + ownHost) || referer.includes('localhost');
   if (isSameOrigin || isSafeReferer) return next();
   return res.status(403).json({ error: 'FORBIDDEN', message: 'رابط مرجعي غير صالح — تأكد من عدم استخدام وسيط خارجي' });
+});
+
+// ---------------------------------------------------------------------------
+// مفاتيح مزوّدي الذكاء الاصطناعي: تُحفظ مشفّرة على الخادم ومربوطة بالحساب
+// (server/aiProviderSecrets.ts)، والمتصفح لا يستلم المفتاح بعد حفظه. لذلك كل
+// طلب AI يحمل اسم المزوّد فقط، ونحقن هنا المفتاح المحفوظ قبل أي معالجة — قبل
+// حارس الحصة أيضًا حتى لا يُحتسب مفتاح المستخدم ضمن حصة مفتاح المنصة.
+// الأولوية: المفتاح المحفوظ للحساب ← المفتاح المرسل في الطلب (توافق نسخة قديمة)
+// ← مفتاح بيئة الخادم داخل كل مسار.
+// ---------------------------------------------------------------------------
+app.use(async (req, res, next) => {
+  try {
+    if (req.method !== 'POST' || !req.path.startsWith('/api/')) return next();
+    const body: any = req.body && typeof req.body === 'object' ? req.body : null;
+    if (!body) return next();
+    const provider = String(body.provider || body?.params?.provider || '').toLowerCase();
+    if (!isAiKeyProvider(provider)) return next();
+    const caller = await authUserFromReq(req);
+    if (!caller) return next();
+    const stored = await getUserAiKey(caller.id, provider);
+    if (!stored) return next();
+    body.apiKey = stored;
+    if (body.params && typeof body.params === 'object') body.params.apiKey = stored;
+    return next();
+  } catch {
+    // تعذّر فك التشفير/قراءة القاعدة لا يُسقط الطلب — يبقى مسار مفتاح البيئة
+    return next();
+  }
 });
 
 // Rate limiting على طبقة HTTP للمسارات المعرّضة للأسيء (حماية brute-force
@@ -831,6 +866,74 @@ app.get('/api/health', async (_req, res) => {
 });
 
 // 1b. Test Connection for any AI Provider (Ollama ping, Gemini, OpenRouter, Qwen, etc.)
+// ---------------------------------------------------------------------------
+// مفاتيح AI الخاصة بالحساب — واجهة إدارة فقط، لا تُعيد أي مفتاح صريح للعميل.
+// ---------------------------------------------------------------------------
+app.get('/api/ai/provider-keys', async (req, res) => {
+  const caller = await authUserFromReq(req);
+  if (!caller) return res.status(401).json({ error: 'جلسة غير صالحة — سجّل الدخول أولاً' });
+  try {
+    res.setHeader('Cache-Control', 'no-store');
+    return res.json({ keys: await listUserAiKeyFlags(caller.id) });
+  } catch (err: any) {
+    return res.status(503).json({ error: 'تعذّر قراءة مفاتيح المزوّدين', detail: err?.message });
+  }
+});
+
+// يقبل { provider, apiKey } لمفتاح واحد أو { keys: { provider: apiKey } } للترحيل.
+// apiKey فارغ = حذف المفتاح. تُحفظ فقط المفاتيح الصالحة، ويرجع التلميح لا المفتاح.
+app.put('/api/ai/provider-keys', async (req, res) => {
+  const caller = await authUserFromReq(req);
+  if (!caller) return res.status(401).json({ error: 'جلسة غير صالحة — سجّل الدخول أولاً' });
+  try {
+    const batch: Record<string, string> = {};
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    if (body.keys && typeof body.keys === 'object') {
+      for (const [provider, value] of Object.entries(body.keys).slice(0, 10)) {
+        if (typeof value === 'string') batch[provider] = value;
+      }
+    } else if (typeof body.provider === 'string') {
+      batch[body.provider] = typeof body.apiKey === 'string' ? body.apiKey : '';
+    }
+
+    const entries = Object.entries(batch);
+    if (entries.length === 0) return res.status(400).json({ error: 'لم يصل أي مفتاح للحفظ' });
+
+    const saved: string[] = [];
+    const skipped: string[] = [];
+    for (const [provider, apiKey] of entries) {
+      if (!isAiKeyProvider(provider)) {
+        skipped.push(provider);
+        continue;
+      }
+      try {
+        await setUserAiKey(caller.id, provider, apiKey);
+        saved.push(provider);
+      } catch (error: any) {
+        // مفتاح غير صالح الطول مثلًا — نكمل الباقي بدل إسقاط الدفعة كلها
+        skipped.push(`${provider}:${error?.message || 'invalid'}`);
+      }
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    return res.json({ ok: true, saved, skipped, keys: await listUserAiKeyFlags(caller.id) });
+  } catch (err: any) {
+    return res.status(503).json({ error: 'تعذّر حفظ مفاتيح المزوّدين', detail: err?.message });
+  }
+});
+
+app.delete('/api/ai/provider-keys/:provider', async (req, res) => {
+  const caller = await authUserFromReq(req);
+  if (!caller) return res.status(401).json({ error: 'جلسة غير صالحة — سجّل الدخول أولاً' });
+  if (!isAiKeyProvider(req.params.provider)) return res.status(400).json({ error: 'مزوّد غير معروف' });
+  try {
+    await deleteUserAiKey(caller.id, req.params.provider);
+    res.setHeader('Cache-Control', 'no-store');
+    return res.json({ ok: true, keys: await listUserAiKeyFlags(caller.id) });
+  } catch (err: any) {
+    return res.status(503).json({ error: 'تعذّر حذف المفتاح', detail: err?.message });
+  }
+});
+
 app.post('/api/ai/test-connection', aiServerKeyQuotaGuard, async (req, res) => {
   const { provider, endpointUrl, apiKey, model } = req.body;
   const startTime = Date.now();
@@ -2001,7 +2104,11 @@ app.post('/api/ai/fetch-models', async (req, res) => {
 // 1f. Live Account Balance / Usage (OpenRouter)
 // Proxy for GET /api/v1/key — surfaces remaining credits & free-tier quota in provider settings.
 app.get('/api/ai/openrouter/balance', async (req, res) => {
-  const apiKey = (req.query.apiKey as string) || process.env.OPENROUTER_API_KEY || '';
+  // المفتاح المحفوظ للخادم أولًا (لا يمرّ في الرابط ولا في سجلّات الوسيط)، ثم
+  // مفتاح الاستعلام لتوافق النسخ القديمة، ثم مفتاح البيئة.
+  const caller = await authUserFromReq(req);
+  const storedKey = caller ? await getUserAiKey(caller.id, 'openrouter').catch(() => '') : '';
+  const apiKey = storedKey || (req.query.apiKey as string) || process.env.OPENROUTER_API_KEY || '';
   if (!apiKey) {
     return res.status(400).json({ error: 'No OpenRouter API key provided or stored in .env' });
   }

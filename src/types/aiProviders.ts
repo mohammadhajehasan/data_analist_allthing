@@ -24,7 +24,15 @@ export interface AIProviderConfig {
   name: string;
   nameAr: string;
   enabled: boolean;
+  /**
+   * لم يبقَ مفتاح في المتصفح: القيمة هنا لا تأتي أبدًا من التخزين المحلي.
+   * تبقى للتوافق مع شيفرة قديمة تُمرّر المفتاح لحظة إدخاله فقط.
+   */
   apiKey?: string;
+  /** true إن كان للحساب مفتاح محفوظ مشفّرًا على الخادم (لا يُعاد المفتاح نفسه). */
+  apiKeySet?: boolean;
+  /** تلميح مقنّع من الخادم (آخر 4 أحرف) لعرضه في الواجهة. */
+  apiKeyHint?: string;
   endpointUrl?: string; // e.g. http://localhost:11434 for Ollama
   defaultModelId: string;
   status: 'connected' | 'disconnected' | 'checking' | 'unconfigured' | 'error';

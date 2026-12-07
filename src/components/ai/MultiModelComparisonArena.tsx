@@ -274,7 +274,6 @@ export const MultiModelComparisonArena: React.FC<MultiModelComparisonArenaProps>
           isLocal: def?.isLocal || false,
           isPrivacyFirst: def?.isPrivacyFirst || false,
           endpointUrl: providerConfig?.endpointUrl,
-          apiKey: providerConfig?.apiKey,
         };
       });
 

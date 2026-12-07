@@ -139,7 +139,7 @@ interface AppContextType {
    updateProviderConfig: (providerId: AIProviderId, updates: Partial<AIProviderConfig>) => void;
    testProviderConnection: (providerId: AIProviderId) => Promise<{ status: 'connected' | 'error'; message: string; latencyMs?: number }>;
     refreshOllamaModels: () => Promise<string[]>;
-    refreshCloudModels: (providerId: AIProviderId, apiKey: string, endpointUrl?: string) => Promise<any[]>;
+    refreshCloudModels: (providerId: AIProviderId, apiKey?: string, endpointUrl?: string) => Promise<any[]>;
     // Authentication
     logout: () => void;
    // Project Snapshot Management
@@ -288,7 +288,9 @@ const parseAISettings = (saved: string | null): AISettings => {
           if (p.selectedModelId) p.selectedModelId = sanitizeStoredModel(p.selectedModelId);
         }
       });
-      return {
+      // مفاتيح المزوّدين لم تعد تُقرأ من المتصفح — تُرحَّل إلى الخادم مرة واحدة
+      // (انظر أثر الترحيل أدناه) وتبقى هنا أعلام «يوجد مفتاح» فقط.
+      return stripProviderSecrets({
         ...INITIAL_AI_SETTINGS,
         ...parsed,
         activeModel,
@@ -300,7 +302,7 @@ const parseAISettings = (saved: string | null): AISettings => {
             defaultModelId: 'gemini-3.8-flash',
           },
         },
-      };
+      });
     }
   } catch (e) {}
   return INITIAL_AI_SETTINGS;
@@ -308,6 +310,53 @@ const parseAISettings = (saved: string | null): AISettings => {
 
 // يُقرأ عند البدء من المفتاح القديم المشترك فقط — ثم يُرحَّل إلى مفتاح كل مستخدم
 const getInitialAISettings = (): AISettings => parseAISettings(localStorage.getItem('carbon_ai_settings'));
+
+/**
+ * إزالة أي مفتاح API من كائن الإعدادات قبل تخزينه أو تمريره للواجهة.
+ * المفاتيح تعيش مشفّرة على الخادم فقط (server/aiProviderSecrets.ts)؛ أي نسخة
+ * في ذاكرة المتصفح أو localStorage هدف سهل لأي XSS.
+ */
+const stripProviderSecrets = (settings: AISettings): AISettings => {
+  const providers: Record<string, any> = {};
+  for (const [id, cfg] of Object.entries(settings.providers || {})) {
+    const copy: Record<string, any> = { ...((cfg || {}) as AIProviderConfig) };
+    delete copy.apiKey;
+    providers[id] = copy;
+  }
+  return { ...settings, providers: providers as AISettings['providers'] };
+};
+
+const PLACEHOLDER_KEY = /demo|xxxx|your[_-]?api|my[_-]?gemini|placeholder/i;
+
+/** المفاتيح الموجودة في تخزين المتصفح القديم — تُرحَّل للخادم ثم تُمحى. */
+const collectStoredProviderKeys = (storageKey: string): Record<string, string> => {
+  try {
+    const raw = localStorage.getItem(storageKey);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    const out: Record<string, string> = {};
+    for (const [id, cfg] of Object.entries(parsed?.providers || {})) {
+      const key = typeof (cfg as any)?.apiKey === 'string' ? (cfg as any).apiKey.trim() : '';
+      if (key && !PLACEHOLDER_KEY.test(key)) out[id] = key;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+};
+
+/** تطبيق أعلام المفاتيح المحفوظة خادميًا (تلميح مقنّع فقط) على الإعدادات. */
+const applyStoredKeyFlags = (
+  settings: AISettings,
+  flags: Record<string, { hint?: string } | undefined>
+): AISettings => {
+  const providers: Record<string, any> = { ...settings.providers };
+  Object.keys(providers).forEach((id) => {
+    const flag = flags[id];
+    providers[id] = { ...providers[id], apiKeySet: Boolean(flag), apiKeyHint: flag?.hint || undefined };
+  });
+  return { ...settings, providers: providers as AISettings['providers'] };
+};
 
 
 const DEFAULT_WORKSPACE: Workspace = {
@@ -750,6 +799,16 @@ export const AppProvider: React.FC<{
   // AI Providers & Models State — إعدادات ومفاتيح API لكل مستخدم على حدة
   const aiSettingsKey = authUser ? `carbon_ai_settings:${authUser.id}` : '';
   const [aiSettings, setAiSettings] = useState<AISettings>(getInitialAISettings);
+  // المفاتيح القديمة تُقرأ أثناء التصيير الأول لهذا المستخدم: أثر الحفظ أدناه يعيد
+  // كتابة الإعدادات منظّفة من المفاتيح قبل أن يعمل أثر الترحيل، فلو قرأناها هناك
+  // لضاع المفتاح بلا أثر.
+  const legacyAiKeysRef = useRef<{ userId: string; keys: Record<string, string> } | null>(null);
+  if (authUser?.id && legacyAiKeysRef.current?.userId !== authUser.id) {
+    legacyAiKeysRef.current = {
+      userId: authUser.id,
+      keys: collectStoredProviderKeys(`carbon_ai_settings:${authUser.id}`),
+    };
+  }
 
   // تحميل إعدادات صاحب الحساب عند الدخول (مع ترحيل المفتاح المشترك القديم لمرة واحدة)
   useEffect(() => {
@@ -766,13 +825,66 @@ export const AppProvider: React.FC<{
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [aiSettingsKey]);
 
-  // Sync AI settings to localStorage (مفتاح لكل مستخدم)
+  // Sync AI settings to localStorage (مفتاح لكل مستخدم) — بلا أي مفتاح API
   useEffect(() => {
     if (!aiSettingsKey) return;
     try {
-      localStorage.setItem(aiSettingsKey, JSON.stringify(aiSettings));
+      localStorage.setItem(aiSettingsKey, JSON.stringify(stripProviderSecrets(aiSettings)));
     } catch (e) {}
   }, [aiSettings, aiSettingsKey]);
+
+  // ترحيل مفاتيح المزوّدين من المتصفح إلى الخادم مرة واحدة، ثم حذفها محليًّا.
+  // لا نحذف النسخة المحلية إلا بعد نجاح الحفظ الخادمي، فلو فشل الطلب تبقى
+  // الإعدادات عاملة وتُعاد المحاولة في الجلسة التالية بدل ضياع المفتاح.
+  useEffect(() => {
+    if (!authUser?.id) return;
+    let cancelled = false;
+    const migrate = async () => {
+      const storageKey = `carbon_ai_settings:${authUser.id}`;
+      const legacyKeys = legacyAiKeysRef.current?.userId === authUser.id ? legacyAiKeysRef.current.keys : {};
+      if (Object.keys(legacyKeys).length > 0) {
+        try {
+          const res = await fetch('/api/ai/provider-keys', {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json', ...aiAuthHeaders() },
+            body: JSON.stringify({ keys: legacyKeys }),
+          });
+          if (!res.ok) throw new Error(String(res.status));
+        } catch {
+          reportSaveFailure({
+            titleAr: 'تعذّر ترحيل مفاتيح المزوّدين',
+            titleEn: 'Could not migrate provider keys',
+            messageAr: 'بقيت المفاتيح في هذا المتصفح مؤقتًا — أعد فتح المنصة لاحقًا لإكمال الترحيل إلى التخزين المشفّر على الخادم.',
+            messageEn: 'Your keys are still in this browser for now — reopen the app later to finish moving them to encrypted server storage.',
+          });
+          return;
+        }
+      }
+
+      // أعلام الحفظ من الخادم — التلميح المقنّع فقط، لا مفتاح
+      try {
+        const res = await fetch('/api/ai/provider-keys', { headers: aiAuthHeaders(), cache: 'no-store' });
+        if (res.ok) {
+          const data = await res.json();
+          if (!cancelled) setAiSettings(prev => applyStoredKeyFlags(prev, data.keys || {}));
+        }
+      } catch { /* الشبكة سقطت: تبقى الأعلام كما هي */ }
+
+      // نجح الترحيل (أو لا مفاتيح قديمة) → امسح أي مفتاح من التخزين المحلي
+      try {
+        const raw = localStorage.getItem(storageKey);
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          for (const cfg of Object.values(parsed?.providers || {})) {
+            if (cfg && typeof cfg === 'object') delete (cfg as any).apiKey;
+          }
+          localStorage.setItem(storageKey, JSON.stringify(parsed));
+        }
+      } catch { /* تخزين غير متاح */ }
+    };
+    void migrate();
+    return () => { cancelled = true; };
+  }, [authUser?.id]);
 
   // لا جلسة محادثة تجريبية: تبدأ فارغة وتُنشأ جلسة جديدة عند فتح المساعد
   const [chatSessions, setChatSessions] = useState<ChatSession[]>([]);
@@ -912,14 +1024,51 @@ export const AppProvider: React.FC<{
     });
   };
 
+  // حفظ المفاتيح يحدث على الخادم فقط؛ هذه الوعود تُنتظر قبل اختبار الاتصال حتى
+  // لا يختبر الطلب مفتاحًا قديمًا بسبب ترتيب غير محدد بين الحفظ والفحص.
+  const pendingKeySaveRef = useRef<Promise<void>>(Promise.resolve());
+
+  const saveProviderKey = async (providerId: AIProviderId, apiKey: string): Promise<void> => {
+    try {
+      const res = await fetch('/api/ai/provider-keys', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', ...aiAuthHeaders() },
+        body: JSON.stringify({ provider: providerId, apiKey }),
+      });
+      if (!res.ok) throw new Error(String(res.status));
+      const data = await res.json().catch(() => ({} as { keys?: Record<string, { hint?: string }> }));
+      setAiSettings(prev => applyStoredKeyFlags(prev, data?.keys || {}));
+    } catch {
+      reportSaveFailure({
+        titleAr: 'تعذّر حفظ مفتاح المزوّد',
+        titleEn: 'Provider key was not saved',
+        messageAr: 'لم يُحفظ المفتاح على الخادم — تحقق من الاتصال وأعد المحاولة.',
+        messageEn: 'The key was not stored on the server — check your connection and try again.',
+      });
+    }
+  };
+
   const updateProviderConfig = (providerId: AIProviderId, updates: Partial<AIProviderConfig>) => {
+    const apiKey = typeof (updates as { apiKey?: unknown }).apiKey === 'string'
+      ? String((updates as { apiKey?: string }).apiKey).trim()
+      : undefined;
+    const safeUpdates: Partial<AIProviderConfig> = { ...updates };
+    delete safeUpdates.apiKey;
+
+    if (apiKey !== undefined) {
+      pendingKeySaveRef.current = saveProviderKey(providerId, apiKey);
+    }
+
     setAiSettings(prev => ({
       ...prev,
       providers: {
         ...prev.providers,
         [providerId]: {
           ...prev.providers[providerId],
-          ...updates,
+          ...safeUpdates,
+          // لا نحتفظ بالمفتاح في الحالة/التخزين — علم فقط حتى يردّ الخادم بالتلميح
+          apiKeySet: apiKey !== undefined ? Boolean(apiKey) : prev.providers[providerId]?.apiKeySet,
+          apiKeyHint: apiKey !== undefined && !apiKey ? undefined : prev.providers[providerId]?.apiKeyHint,
         },
       },
     }));
@@ -928,6 +1077,8 @@ export const AppProvider: React.FC<{
   const testProviderConnection = async (providerId: AIProviderId): Promise<{ status: 'connected' | 'error'; message: string; latencyMs?: number }> => {
     const config = aiSettings.providers[providerId];
     try {
+      // انتظر أي حفظ مفتاح جارٍ — الخادم هو من يقرأ المفتاح المحفوظ
+      await pendingKeySaveRef.current;
       updateProviderConfig(providerId, { status: 'checking' });
       const res = await fetch('/api/ai/test-connection', {
         method: 'POST',
@@ -935,7 +1086,6 @@ export const AppProvider: React.FC<{
         body: JSON.stringify({
           provider: providerId,
           endpointUrl: config?.endpointUrl,
-          apiKey: config?.apiKey,
           model: config?.defaultModelId,
         }),
       });
@@ -1013,36 +1163,39 @@ const refreshOllamaModels = async (): Promise<string[]> => {
 
     for (const providerId of cloudProviders) {
       const config = aiSettings.providers[providerId];
-      const currentKey = (config.apiKey || '').trim();
-      const keyChanged = currentKey !== (lastDiscoveredKeys.current[providerId] ?? null);
+      // المفتاح غير موجود في المتصفح: نكتفي ببصمة غير سرّية (وُجد مفتاح + تلميحه).
+      const fingerprint = config.apiKeySet ? `saved:${config.apiKeyHint || ''}` : '';
+      const keyChanged = fingerprint !== (lastDiscoveredKeys.current[providerId] ?? null);
       // openrouter: الخادم قد يحمل المفتاح في .env؛ freellmapi: الموجّه المحلي يعمل بلا مفتاح موحّد.
       const serverKeyProvider = providerId === 'openrouter' || providerId === 'freellmapi';
 
-      if ((currentKey || serverKeyProvider) && keyChanged) {
-        lastDiscoveredKeys.current[providerId] = currentKey;
+      if ((fingerprint || serverKeyProvider) && keyChanged) {
+        lastDiscoveredKeys.current[providerId] = fingerprint;
         const timeoutId = setTimeout(() => {
-          refreshCloudModels(providerId, currentKey, config.endpointUrl);
+          refreshCloudModels(providerId, undefined, config.endpointUrl);
         }, 500);
         timeouts.push(timeoutId);
       }
     }
     return () => timeouts.forEach(clearTimeout);
   }, [
-    aiSettings.providers.gemini.apiKey,
-    aiSettings.providers.qwen.apiKey,
-    aiSettings.providers.deepseek.apiKey,
-    aiSettings.providers.openrouter.apiKey,
-    aiSettings.providers.custom_openai.apiKey,
-    aiSettings.providers.freellmapi.apiKey,
+    aiSettings.providers.gemini.apiKeySet,
+    aiSettings.providers.qwen.apiKeySet,
+    aiSettings.providers.deepseek.apiKeySet,
+    aiSettings.providers.openrouter.apiKeySet,
+    aiSettings.providers.custom_openai.apiKeySet,
+    aiSettings.providers.freellmapi.apiKeySet,
   ]);
 
   // Dynamic Model Discovery for Cloud Providers
-    const refreshCloudModels = async (providerId: AIProviderId, apiKey: string, endpointUrl?: string): Promise<Array<{id: string; name: string; isFree: boolean; costPer1kTokens?: number; contextWindow?: number; capabilities?: string[]}>> => {
+    // المفتاح لم يعد يُرسل من المتصفح — الخادم يستخدم المفتاح المحفوظ للحساب
+    // (أو مفتاح البيئة) حسب المزوّد.
+    const refreshCloudModels = async (providerId: AIProviderId, _apiKey?: string, endpointUrl?: string): Promise<Array<{id: string; name: string; isFree: boolean; costPer1kTokens?: number; contextWindow?: number; capabilities?: string[]}>> => {
       try {
         const res = await fetch('/api/ai/fetch-models', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ provider: providerId, apiKey, endpointUrl }),
+          headers: { 'Content-Type': 'application/json', ...aiAuthHeaders() },
+          body: JSON.stringify({ provider: providerId, endpointUrl }),
         });
         const data = await res.json();
         if (data.models) {
@@ -1068,7 +1221,7 @@ const refreshOllamaModels = async (): Promise<string[]> => {
 
     for (const providerId of cloudProviders) {
       const config = aiSettings.providers[providerId];
-      const hasKey = config.apiKey && config.apiKey.trim().length > 0;
+      const hasKey = Boolean(config.apiKeySet);
       // openrouter/freellmapi: يُكتشفان حتى بلا مفتاح متصفح (مفتاح .env أو موجّه محلي بلا مفتاح).
       const serverKeyProvider = providerId === 'openrouter' || providerId === 'freellmapi';
       const needsDiscovery = (hasKey || serverKeyProvider) && (!config.discoveredModels || config.discoveredModels.length === 0);
@@ -1076,18 +1229,18 @@ const refreshOllamaModels = async (): Promise<string[]> => {
       if (needsDiscovery) {
         // Debounce to avoid multiple rapid calls; اجمع كل المؤقتات بدل العودة من أول مزود.
         timeouts.push(setTimeout(() => {
-          refreshCloudModels(providerId, config.apiKey || '', config.endpointUrl);
+          refreshCloudModels(providerId, undefined, config.endpointUrl);
         }, 500));
       }
     }
     return () => timeouts.forEach(clearTimeout);
   }, [
-    aiSettings.providers.gemini.apiKey,
-    aiSettings.providers.qwen.apiKey,
-    aiSettings.providers.deepseek.apiKey,
-    aiSettings.providers.openrouter.apiKey,
-    aiSettings.providers.custom_openai.apiKey,
-    aiSettings.providers.freellmapi.apiKey,
+    aiSettings.providers.gemini.apiKeySet,
+    aiSettings.providers.qwen.apiKeySet,
+    aiSettings.providers.deepseek.apiKeySet,
+    aiSettings.providers.openrouter.apiKeySet,
+    aiSettings.providers.custom_openai.apiKeySet,
+    aiSettings.providers.freellmapi.apiKeySet,
   ]);
 
   // ----------------------------------------------------
@@ -1386,7 +1539,6 @@ const refreshOllamaModels = async (): Promise<string[]> => {
           provider: aiSettings.activeProvider,
           model: aiSettings.activeModel,
           endpointUrl: activeProviderConf?.endpointUrl,
-          apiKey: activeProviderConf?.apiKey,
         }),
       });
 

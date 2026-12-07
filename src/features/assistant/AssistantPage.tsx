@@ -122,7 +122,6 @@ export const AssistantPage: React.FC = () => {
           provider: aiSettings.activeProvider,
           model: aiSettings.activeModel,
           endpointUrl: activeProviderConf.endpointUrl,
-          apiKey: activeProviderConf.apiKey,
           datasetContext: targetDataset ? {
             // الخادم يربط التحليل بمجموعة بعينها عبر id؛ إسقاطه كان يجعل
             // الأدوات تعمل على مجموعة أخرى أو على لا شيء.

@@ -343,7 +343,6 @@ export const ReportsPage: React.FC = () => {
           focusAngle: selectedFocus,
           tone: selectedTone,
           endpointUrl: aiSettings?.providers?.[selectedProvider as any]?.endpointUrl,
-          apiKey: aiSettings?.providers?.[selectedProvider as any]?.apiKey,
         }),
       });
 

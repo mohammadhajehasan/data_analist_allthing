@@ -118,11 +118,11 @@ export function formatQuotaExhaustedMessage(quota: AiQuotaInfo, isAr: boolean, n
   if (isAr) {
     return {
       title: 'انتهت حصة اليوم لاستخدام مفتاح المنصة',
-      description: `استهلكت الحصة اليومية (${quota.used}/${quota.limit} طلب). ${prefix}${countdown} — أو أضف مفتاحك الخاص من إعدادات النماذج لتصبح بلا حدود (المفتاح يبقى في متصفحك فقط).`,
+      description: `استهلكت الحصة اليومية (${quota.used}/${quota.limit} طلب). ${prefix}${countdown} — أو أضف مفتاحك الخاص من إعدادات النماذج لتصبح بلا حدود (مفتاحك يُحفظ مشفّرًا على الخادم داخل حسابك ولا يعود إلى المتصفح).`,
     };
   }
   return {
     title: 'Daily server-key quota exhausted',
-    description: `You used your daily allowance (${quota.used}/${quota.limit} requests). ${prefix}${countdown} — or add your own key in model settings for unlimited use (the key stays in your browser only).`,
+    description: `You used your daily allowance (${quota.used}/${quota.limit} requests). ${prefix}${countdown} — or add your own key in model settings for unlimited use (your key is stored encrypted on the server under your account and never returns to the browser).`,
   };
 }

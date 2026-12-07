@@ -198,7 +198,6 @@ export const NL2SQLPage: React.FC = () => {
           provider: activeAIModelDef.provider,
           model: activeAIModelDef.id,
           endpointUrl: aiSettings.providers[activeAIModelDef.provider]?.endpointUrl,
-          apiKey: aiSettings.providers[activeAIModelDef.provider]?.apiKey,
         }),
       });
       const data = await res.json();
@@ -264,7 +263,6 @@ export const NL2SQLPage: React.FC = () => {
         provider: activeAIModelDef.provider,
         model: activeAIModelDef.id,
         endpointUrl: providerCfg?.endpointUrl,
-        apiKey: providerCfg?.apiKey,
       });
       setOptimizationResult(data);
     } catch (err) {

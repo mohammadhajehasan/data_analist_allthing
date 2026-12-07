@@ -143,7 +143,7 @@ describe('AppContext & AI Provider State Management Integration Tests', () => {
     expect(capturedContext.aiSettings.activeModel).toBe('ollama/qwen2.5-coder:7b');
   });
 
-  it('updates individual provider credentials correctly', async () => {
+  it('يحفظ المفتاح كعلم خادمي ولا يُبقيه في حالة المتصفح', async () => {
     let capturedContext: any = null;
 
     const TestComponent = () => {
@@ -167,8 +167,11 @@ describe('AppContext & AI Provider State Management Integration Tests', () => {
       });
     });
 
-    expect(capturedContext.aiSettings.providers.openrouter.apiKey).toBe('sk-or-new-test-token');
+    // المفتاح لا يعود إلى الحالة (ومن ثمّ لا يُكتب في localStorage): علم فقط
+    expect(capturedContext.aiSettings.providers.openrouter.apiKey).toBeUndefined();
+    expect(capturedContext.aiSettings.providers.openrouter.apiKeySet).toBe(true);
     expect(capturedContext.aiSettings.providers.openrouter.enabled).toBe(true);
+    expect(JSON.stringify(capturedContext.aiSettings)).not.toContain('sk-or-new-test-token');
   });
 
   it('supports dynamic language switching and localization utilities', async () => {

@@ -1,4 +1,4 @@
-import React, { useState, useRef, useEffect } from 'react';
+import React, { useState, useRef, useEffect, lazy, Suspense } from 'react';
 import {
   Cpu,
   ChevronDown,
@@ -14,7 +14,10 @@ import {
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 import { AIProviderId } from '../../types';
-import { AIProviderModal } from './AIProviderModal';
+// نافذة إعداد المزوّدين (~45KB مصدر) لا تظهر إلا بالطلب — تُحمّل عند الفتح.
+const AIProviderModal = lazy(() =>
+  import('./AIProviderModal').then(m => ({ default: m.AIProviderModal }))
+);
 import { AiQuotaBadge } from './AiQuotaBadge';
 import { fetchAiQuota, type AiQuotaInfo } from '../../services/aiQuotaService';
 
@@ -55,14 +58,14 @@ export const AIModelSelector: React.FC<AIModelSelectorProps> = ({
   const handleRefreshCloudModels = async (provider: AIProviderId) => {
     const config = aiSettings.providers[provider];
     // freellmapi موجّه محلي: يعمل بلا مفتاح متصفح (مفتاح .env أو بلا مفتاح إطلاقاً).
-    if (!config?.apiKey && provider !== 'freellmapi') {
+    if (!config?.apiKeySet && !config?.apiKey && provider !== 'freellmapi') {
       toast.error(isAr ? 'المزود يحتاج مفتاح API' : 'Provider requires API key');
       return;
     }
     
     setIsRefreshingModels(provider);
     try {
-      const models = await refreshCloudModels(provider, config.apiKey, config.endpointUrl);
+      const models = await refreshCloudModels(provider, undefined, config.endpointUrl);
       if (models.length > 0) {
         toast.success(isAr ? 'تم تحديث النماذج' : 'Models refreshed');
       } else {
@@ -89,6 +92,7 @@ export const AIModelSelector: React.FC<AIModelSelectorProps> = ({
     if (model.provider === 'ollama') return false;
     const cfg = aiSettings.providers[model.provider];
     if (cfg?.isLocalOnly) return false;
+    if (cfg?.apiKeySet) return false;
     const key = (cfg?.apiKey || '').trim();
     if (key && !KEY_LOOKS_PLACEHOLDER.test(key)) return false;
     return true;
@@ -364,7 +368,11 @@ export const AIModelSelector: React.FC<AIModelSelectorProps> = ({
       </div>
 
       {/* AI Provider Modal */}
-      <AIProviderModal isOpen={isModalOpen} onClose={() => setIsModalOpen(false)} />
+      {isModalOpen && (
+        <Suspense fallback={null}>
+          <AIProviderModal isOpen onClose={() => setIsModalOpen(false)} />
+        </Suspense>
+      )}
     </>
   );
 };

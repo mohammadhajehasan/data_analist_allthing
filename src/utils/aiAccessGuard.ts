@@ -52,7 +52,8 @@ export function fetchServerAiProviders(): Promise<AIProviderId[]> {
  * Single source of truth for "can this browser send AI requests?".
  * نسخة مطابقة لقاعدة الخادم (مفتاح المستخدم أولاً ثم مفتاح البيئة):
  *   1. المحركات المحلية (Ollama) — مسموحة دائماً بلا مفتاح.
- *   2. مفتاح المستخدم الحقيقي (BYOK، محفوظ في متصفحه) — مسموح.
+ *   2. مفتاح المستخدم الحقيقي (BYOK، محفوظ مشفّرًا على الخادم في حسابه
+ *      فيصل علمه `apiKeySet` إلى المتصفح) — مسموح.
  *   3. لا مفتاح للمستخدم لكن الخادم يُعلن عن المزوّد عبر مفاتيح بيئته
  *      (/api/health → aiProvidersEnabled) — مسموح: الطلب يمتطي مفتاح الخادم
  *      والخادم هو من يجيب نهائياً.
@@ -70,7 +71,10 @@ export function checkAiAccess(
 
   const key = (config?.apiKey || '').trim();
   const looksPlaceholder = /demo|xxxx|your[_-]?api|my[_-]?gemini|placeholder/i.test(key);
-  if (key && !looksPlaceholder) {
+  // المفتاح لم يعد في المتصفح: `apiKeySet` يعني أن للحساب مفتاحًا محفوظًا مشفّرًا
+  // على الخادم (وصل من /api/ai/provider-keys). المفتاح المرسل لحظة الإدخال يبقى مقبولًا.
+  const hasUserKey = Boolean(config?.apiKeySet) || (Boolean(key) && !looksPlaceholder);
+  if (hasUserKey) {
     if (providerId === 'custom_openai' && !(config?.endpointUrl || '').trim()) {
       return { ok: false, isLocal: false, reason: 'no-endpoint' };
     }
@@ -104,11 +108,11 @@ export function aiAccessBlockMessage(
   return isAr
     ? {
         title: 'مفتاح الذكاء الاصطناعي مطلوب',
-        description: `أدخل مفتاح API الخاص بمزوّد ${providerName} من صفحة النماذج واضغط "حفظ واختبار" — المفتاح يُحفظ في متصفحك فقط. أو بدّل إلى محرك Ollama المحلي من منتقي النماذج ليعمل التوليد بلا أي مفتاح.`,
+        description: `أدخل مفتاح API الخاص بمزوّد ${providerName} من صفحة النماذج واضغط "حفظ واختبار" — يُحفظ المفتاح مشفّرًا على الخادم داخل حسابك ولا يعود إلى المتصفح. أو بدّل إلى محرك Ollama المحلي من منتقي النماذج ليعمل التوليد بلا أي مفتاح.`,
       }
     : {
         title: 'AI API Key Required',
-        description: `Add your ${providerName} API key on the Model Config page and press "Save & Test" — the key stays in your browser only. Or switch to the local Ollama engine from the model selector to generate with no key at all.`,
+        description: `Add your ${providerName} API key on the Model Config page and press "Save & Test" — it is stored encrypted on the server under your account and never returns to the browser. Or switch to the local Ollama engine from the model selector to generate with no key at all.`,
       };
 }
 

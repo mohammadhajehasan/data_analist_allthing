@@ -293,7 +293,6 @@ const WorkflowStudioContent: React.FC = () => {
     provider: aiSettings.activeProvider,
     model: aiSettings.activeModel,
     endpointUrl: activeProviderConf?.endpointUrl,
-    apiKey: activeProviderConf?.apiKey,
   };
 
   const reactFlowWrapper = useRef<HTMLDivElement>(null);

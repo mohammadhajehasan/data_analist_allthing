@@ -43,7 +43,8 @@ export function computeProviderReadiness(
 ): ProviderReadiness {
   const cfg = aiSettings.providers[providerId];
   const key = (cfg?.apiKey || '').trim();
-  const hasUserKey = Boolean(key) && !KEY_LOOKS_PLACEHOLDER.test(key);
+  // المفتاح غير موجود في المتصفح — العلم القادم من الخادم يكفي لاعتباره جاهزًا
+  const hasUserKey = Boolean(cfg?.apiKeySet) || (Boolean(key) && !KEY_LOOKS_PLACEHOLDER.test(key));
   const isLocal = providerId === 'ollama' || Boolean(cfg?.isLocalOnly);
 
   if (isLocal) {

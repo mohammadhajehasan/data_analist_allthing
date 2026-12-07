@@ -877,7 +877,6 @@ export async function executeWorkflowPipeline(options: WorkflowExecutorOptions):
                   ? (aiProviderConfig?.model || config.model)
                   : (config.model || aiProviderConfig?.model),
                 endpointUrl: aiProviderConfig?.endpointUrl,
-                apiKey: aiProviderConfig?.apiKey,
                 language: isAr ? 'ar' : 'en',
               }),
             });

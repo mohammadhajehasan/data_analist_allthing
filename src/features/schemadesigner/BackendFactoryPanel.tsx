@@ -161,7 +161,6 @@ const BackendFactoryPanel: React.FC<BackendFactoryPanelProps> = ({ model, dialec
               // المزوّد والنموذج والمفتاح من الإعدادات النشطة للمستخدم
               provider: aiSettings.activeProvider,
               model: aiSettings.activeModel,
-              apiKey: activeAiConfig?.apiKey,
               endpointUrl: activeAiConfig?.endpointUrl,
               language,
               tables: analysis.tables.map(table => ({

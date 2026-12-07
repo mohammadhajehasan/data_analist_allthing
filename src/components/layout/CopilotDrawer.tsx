@@ -107,7 +107,6 @@ export const CopilotDrawer: React.FC = () => {
           provider: aiSettings.activeProvider,
           model: aiSettings.activeModel,
           endpointUrl: activeProviderConf.endpointUrl,
-          apiKey: activeProviderConf.apiKey,
           datasetContext: targetDataset ? {
             id: targetDataset.id,
             name: targetDataset.name,

@@ -92,6 +92,9 @@ export const ModelConfigPage: React.FC = () => {
   const [selectedProviderId, setSelectedProviderId] = useState<AIProviderId>('ollama');
   const [testingId, setTestingId] = useState<AIProviderId | null>(null);
   const [showKeys, setShowKeys] = useState<Record<string, boolean>>({});
+  // مسودة إدخال المفتاح: لا تُخزَّن في حالة التطبيق ولا في localStorage — تُرسل
+  // مرة واحدة عند «حفظ واختبار» لتُشفّر على الخادم.
+  const [keyDrafts, setKeyDrafts] = useState<Record<string, string>>({});
 
   // "انتقال عميق" من قائمة جاهزية AI في الهيدر: افتح المزوّد المطلوب وركّز حقل مفتاحه
   const apiKeyInputRef = useRef<HTMLInputElement | null>(null);
@@ -276,11 +279,11 @@ export const ModelConfigPage: React.FC = () => {
     return m;
   };
 
-  // يحفظ المفتاح في المتصفح (localStorage) ثم يطلق اختبار الاتصال تلقائياً
+  // يحفظ المفتاح مشفّرًا على الخادم (داخل الحساب) ثم يطلق اختبار الاتصال تلقائياً
   const handleSaveKey = async (providerId: AIProviderId) => {
     const cfg = aiSettings.providers[providerId];
-    const key = (cfg?.apiKey || '').trim();
-    if (providerId !== 'ollama' && !key) {
+    const key = (keyDrafts[providerId] || '').trim();
+    if (providerId !== 'ollama' && !key && !cfg?.apiKeySet) {
       toast.warning(
         isAr ? 'المفتاح فارغ' : 'Empty Key',
         isAr ? 'أدخل مفتاح API أولاً — يمكنك الحصول عليه من صفحة المزود الخاص به.' : 'Enter an API key first — get one from the provider console.'
@@ -301,11 +304,14 @@ export const ModelConfigPage: React.FC = () => {
       );
       return;
     }
-    updateProviderConfig(providerId, { apiKey: key });
-    toast.success(
-      isAr ? 'تم حفظ المفتاح' : 'Key Saved',
-      isAr ? 'حُفظ المفتاح في متصفحك فقط — جاري اختبار الاتصال الآن...' : 'Stored in your browser only — testing connection now...'
-    );
+    if (key) {
+      updateProviderConfig(providerId, { apiKey: key });
+      setKeyDrafts(prev => ({ ...prev, [providerId]: '' }));
+      toast.success(
+        isAr ? 'تم حفظ المفتاح' : 'Key Saved',
+        isAr ? 'حُفظ المفتاح مشفّرًا على الخادم داخل حسابك — جاري اختبار الاتصال...' : 'Stored encrypted on the server under your account — testing connection...'
+      );
+    }
     await handleTestConnection(providerId);
   };
 
@@ -400,7 +406,6 @@ export const ModelConfigPage: React.FC = () => {
           prompt: sandboxPrompt,
           systemInstruction: sandboxSystemInstruction,
           endpointUrl: providerConfig?.endpointUrl,
-          apiKey: providerConfig?.apiKey,
           temperature: sandboxTemperature,
           maxTokens: sandboxMaxTokens,
         }),
@@ -1021,15 +1026,15 @@ export const ModelConfigPage: React.FC = () => {
                     <input
                       ref={apiKeyInputRef}
                       type={showKeys.gemini ? 'text' : 'password'}
-                      value={currentProvider.apiKey || ''}
-                      onChange={(e) => updateProviderConfig('gemini', { apiKey: e.target.value })}
-                      placeholder="AIza... (من https://aistudio.google.com/apikey)"
+                      value={keyDrafts.gemini ?? ''}
+                      onChange={(e) => setKeyDrafts(prev => ({ ...prev, gemini: e.target.value }))}
+                      placeholder={currentProvider.apiKeySet ? (currentProvider.apiKeyHint || '•••• (محفوظ على الخادم)') : 'AIza... (من https://aistudio.google.com/apikey)'}
                       className="w-full h-9 px-3 text-xs bg-[var(--cds-layer-01)] text-[var(--cds-text-01)] border border-[var(--cds-border-strong)] focus:border-[var(--cds-interactive-01)] focus:outline-hidden font-mono rounded-xs"
                     />
                     <p className="text-[11px] text-[var(--cds-text-03)] mt-1">
                       {isAr
-                        ? 'يُحفظ المفتاح في متصفحك فقط ويُستخدم لطلبات Gemini عبر الخادم. اتركه فارغاً لاستخدام GEMINI_API_KEY من إعدادات الخادم (.env).'
-                        : 'Stored only in your browser and used for server-proxied Gemini calls. Leave empty to fall back to the server-side GEMINI_API_KEY (.env).'}
+                        ? 'يُحفظ المفتاح مشفّرًا على الخادم داخل حسابك ولا يعود إلى المتصفح. اتركه فارغاً لاستخدام GEMINI_API_KEY من إعدادات الخادم (.env).'
+                        : 'The key is stored encrypted on the server under your account and never returns to the browser. Leave empty to fall back to the server-side GEMINI_API_KEY (.env).'}
                     </p>
                   </div>
                 )}
@@ -1052,9 +1057,9 @@ export const ModelConfigPage: React.FC = () => {
                     <input
                       ref={apiKeyInputRef}
                       type={showKeys[currentProvider.providerId] ? 'text' : 'password'}
-                      value={currentProvider.apiKey || ''}
-                      onChange={(e) => updateProviderConfig(currentProvider.providerId, { apiKey: e.target.value })}
-                      placeholder="sk-or-v1-... or your API token"
+                      value={keyDrafts[currentProvider.providerId] ?? ''}
+                      onChange={(e) => setKeyDrafts(prev => ({ ...prev, [currentProvider.providerId]: e.target.value }))}
+                      placeholder={currentProvider.apiKeySet ? (currentProvider.apiKeyHint || '•••• (محفوظ على الخادم)') : 'sk-or-v1-... or your API token'}
                       className="w-full h-9 px-3 text-xs bg-[var(--cds-layer-01)] text-[var(--cds-text-01)] border border-[var(--cds-border-strong)] focus:border-[var(--cds-interactive-01)] focus:outline-hidden font-mono rounded-xs"
                     />
                   </div>

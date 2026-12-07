@@ -45,9 +45,19 @@ The platform implements a unified, multi-provider LLM orchestration layer that d
 
 ## 2. Data Schema & Persistent State | هيكل البيانات وحالة الحفظ
 
-The AI state is managed by the `AppContext` React Provider and persisted inside the client browser's `localStorage` (key: `carbon_ai_settings`) as JSON.
+The AI state is managed by the `AppContext` React Provider and persisted inside the client browser's `localStorage` (key: `carbon_ai_settings:<userId>`) as JSON — **without any provider API key**. Provider keys live only in encrypted server storage (`server/aiProviderSecrets.ts`, table `user_ai_provider_keys`, AES-256-GCM with AAD `userId:provider`); the browser receives just a flag and a masked hint (`apiKeySet` / `apiKeyHint`).
 
-يتم إدارة حالة المحركات عبر مزود الحالة `AppContext` ومزامنتها محلياً في متصفح المستخدم تحت المفتاح `carbon_ai_settings`.
+يتم إدارة حالة المحركات عبر مزود الحالة `AppContext` ومزامنتها محلياً في متصفح المستخدم تحت المفتاح `carbon_ai_settings:<userId>` — **بلا أي مفتاح API**. مفاتيح المزوّدين تُحفظ مشفّرة على الخادم فقط (`server/aiProviderSecrets.ts`، جدول `user_ai_provider_keys`، تشفير AES-256-GCM مع AAD = `userId:provider`)، ولا يصل للمتصفح سوى علم `apiKeySet` وتلميح مقنّع `apiKeyHint`.
+
+### Provider key endpoints | نقاط نهاية مفاتيح المزوّدين
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `GET` | `/api/ai/provider-keys` | أعلام المفاتيح المحفوظة + تلميح مقنّع فقط (لا مفتاح) |
+| `PUT` | `/api/ai/provider-keys` | `{ keys: { gemini: "..." } }` أو `{ provider, apiKey }` — تشفير وحفظ |
+| `DELETE` | `/api/ai/provider-keys/:provider` | حذف مفتاح المزوّد للحساب |
+
+بعد الحفظ لا يعيد الخادم المفتاح أبداً. أي طلب AI (`POST /api/ai/*`) يحمل `provider` يُحقن فيه المفتاح المحفوظ للطلب على الخادم (middleware في `server.ts`)؛ لا ترسله الواجهة. المفاتيح القديمة التي كانت في `localStorage` تُرحَّل تلقائياً إلى الخادم عند أول تحميل للحساب ثم تُمحى من المتصفح.
 
 ### JSON Structure (`AISettings`) | هيكل البيانات
 ```json
@@ -77,7 +87,8 @@ The AI state is managed by the `AppContext` React Provider and persisted inside 
       "endpointUrl": "http://localhost:8000/v1",
       "defaultModelId": "custom_openai/default",
       "status": "unconfigured",
-      "apiKey": "sk-local-key",
+      "apiKeySet": false,
+      "apiKeyHint": null,
       "isLocalOnly": true
     }
   }
@@ -102,7 +113,6 @@ To verify that local or cloud-hosted engines are running and reachable, the plat
 {
   "provider": "custom_openai",
   "endpointUrl": "http://localhost:8000/v1",
-  "apiKey": "optional-key-here",
   "model": "default"
 }
 ```

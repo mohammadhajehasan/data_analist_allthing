@@ -673,7 +673,6 @@ export const SlidesExportPanel: React.FC = () => {
           provider: aiSettings.activeProvider,
           model: aiSettings.activeModel,
           endpointUrl: aiSettings.providers[aiSettings.activeProvider]?.endpointUrl,
-          apiKey: aiSettings.providers[aiSettings.activeProvider]?.apiKey,
         }),
       });
       const data = await res.json().catch(() => ({}));

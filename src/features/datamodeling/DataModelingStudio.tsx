@@ -266,7 +266,6 @@ export const DataModelingStudio: React.FC = () => {
           model: modelDef.id,
           provider: modelDef.provider,
           endpointUrl: providerCfg?.endpointUrl,
-          apiKey: providerCfg?.apiKey,
           language,
         }),
       });

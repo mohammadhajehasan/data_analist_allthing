@@ -61,7 +61,6 @@ export const ProfilingPage: React.FC = () => {
           provider: aiSettings.activeProvider,
           model: aiSettings.activeModel,
           endpointUrl: activeProviderConf?.endpointUrl,
-          apiKey: activeProviderConf?.apiKey,
         }),
       });
       const data = await res.json();

@@ -21,6 +21,7 @@ import {
   Check,
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
+import { aiAuthHeaders } from '../../utils/aiAccessGuard';
 import { AIProviderId, AIPrivacyMode, AIModelDefinition } from '../../types';
 
 interface AIProviderModalProps {
@@ -46,6 +47,9 @@ export const AIProviderModal: React.FC<AIProviderModalProps> = ({ isOpen, onClos
   const [activeTab, setActiveTab] = useState<AIProviderId | 'privacy'>('ollama');
   const [testingId, setTestingId] = useState<AIProviderId | null>(null);
   const [showKey, setShowKey] = useState<Record<string, boolean>>({});
+  // مسودة الإدخال فقط — المفتاح لا يدخل حالة التطبيق ولا التخزين المحلي؛
+  // يُرسل مرة واحدة عند الحفظ ليُشفّر على الخادم.
+  const [keyDrafts, setKeyDrafts] = useState<Record<string, string>>({});
   const [copiedCmd, setCopiedCmd] = useState<string | null>(null);
   const [isRefreshingOllama, setIsRefreshingOllama] = useState(false);
 
@@ -61,14 +65,16 @@ export const AIProviderModal: React.FC<AIProviderModalProps> = ({ isOpen, onClos
   }
   const [orBalance, setOrBalance] = useState<ORBalance | null>(null);
   const [orBalanceError, setOrBalanceError] = useState<string | null>(null);
-  const openrouterKey = (aiSettings.providers.openrouter.apiKey || '').trim();
+  const openrouterKeyset = aiSettings.providers.openrouter.apiKeySet;
+  const openrouterKeyHint = aiSettings.providers.openrouter.apiKeyHint;
 
   useEffect(() => {
     if (!isOpen || activeTab !== 'openrouter') return;
     let cancelled = false;
     setOrBalance(null);
     setOrBalanceError(null);
-    fetch(`/api/ai/openrouter/balance?apiKey=${encodeURIComponent(openrouterKey)}`)
+    // لا مفتاح في الرابط: الخادم يقرأ المفتاح المحفوظ للحساب (أو مفتاح البيئة)
+    fetch('/api/ai/openrouter/balance', { headers: aiAuthHeaders() })
       .then(async (res) => {
         const j = await res.json();
         if (!res.ok) throw new Error(j.error || `HTTP ${res.status}`);
@@ -77,7 +83,7 @@ export const AIProviderModal: React.FC<AIProviderModalProps> = ({ isOpen, onClos
       .catch((e) => { if (!cancelled) setOrBalanceError(e.message); });
     return () => { cancelled = true; };
     // Re-fetch whenever the stored key changes so the balance always matches the key
-  }, [isOpen, activeTab, openrouterKey]);
+  }, [isOpen, activeTab, openrouterKeyset, openrouterKeyHint]);
 
   if (!isOpen) return null;
 
@@ -564,17 +570,32 @@ export const AIProviderModal: React.FC<AIProviderModalProps> = ({ isOpen, onClos
                           {showKey[currentProvider.providerId] ? (isAr ? 'إخفاء' : 'Hide') : (isAr ? 'إظهار' : 'Show')}
                         </button>
                       </label>
-                      <div className="relative">
+                      <div className="flex items-center gap-2">
                         <input
                           type={showKey[currentProvider.providerId] ? 'text' : 'password'}
-                          value={currentProvider.apiKey || ''}
-                          onChange={(e) => updateProviderConfig(currentProvider.providerId, { apiKey: e.target.value })}
-                          placeholder="sk-..."
-                          className="w-full px-3 py-2 text-xs bg-[var(--cds-layer-01)] text-[var(--cds-text-01)] border border-[var(--cds-border-strong)] focus:border-[var(--cds-interactive-01)] focus:outline-hidden font-mono"
+                          value={keyDrafts[currentProvider.providerId] ?? ''}
+                          onChange={(e) => setKeyDrafts(prev => ({ ...prev, [currentProvider.providerId]: e.target.value }))}
+                          placeholder={currentProvider.apiKeySet ? (currentProvider.apiKeyHint || '••••') : 'sk-...'}
+                          className="flex-1 px-3 py-2 text-xs bg-[var(--cds-layer-01)] text-[var(--cds-text-01)] border border-[var(--cds-border-strong)] focus:border-[var(--cds-interactive-01)] focus:outline-hidden font-mono"
                         />
+                        <button
+                          type="button"
+                          disabled={!(keyDrafts[currentProvider.providerId] || '').trim()}
+                          onClick={() => {
+                            const draft = (keyDrafts[currentProvider.providerId] || '').trim();
+                            updateProviderConfig(currentProvider.providerId, { apiKey: draft });
+                            setKeyDrafts(prev => ({ ...prev, [currentProvider.providerId]: '' }));
+                            toast.success(isAr ? 'تم حفظ المفتاح' : 'Key Saved', isAr ? 'حُفظ مشفّرًا على الخادم داخل حسابك.' : 'Stored encrypted on the server under your account.');
+                          }}
+                          className="px-3 py-2 text-xs bg-[var(--cds-interactive-01)] disabled:opacity-40 text-white font-medium"
+                        >
+                          {isAr ? 'حفظ المفتاح' : 'Save key'}
+                        </button>
                       </div>
                       <p className="text-[11px] text-[var(--cds-text-03)] mt-1">
-                        {isAr ? 'يتم حفظ المفتاح محلياً في متصفحك بشكل آمن ولا يرسل لأي طرف ثالث.' : 'Keys are safely held in local browser storage and used solely to proxy query requests.'}
+                        {currentProvider.apiKeySet
+                          ? (isAr ? 'المفتاح محفوظ مشفّرًا على الخادم داخل حسابك ولا يعود إلى المتصفح — اكتب مفتاحًا جديدًا لاستبداله.' : 'The key is stored encrypted on the server under your account and never returns to the browser — type a new key to replace it.')
+                          : (isAr ? 'لا يبقى المفتاح في المتصفح: يُشفّر على الخادم ويُستخدم لتمرير الطلبات فقط.' : 'The key never stays in the browser: it is encrypted on the server and only used to proxy requests.')}
                       </p>
                     </div>
                   )}
