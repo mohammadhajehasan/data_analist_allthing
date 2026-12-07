@@ -1908,21 +1908,34 @@ print(f"Example prediction: {prediction[0]:.6f}")
 
     const timeColumn = detectTimeColumn(headers, [yAxisCol, ...xAxisCols]);
 
-    const built = buildLogisticOutcome({
-      rows: records,
-      targetColumn: yAxisCol,
-      featureColumns: xAxisCols,
-      timeColumn,
-      autoTune: logisticAutoTune,
-      lambda: logisticLambda,
-      balanced: logisticBalanced,
-      autoThreshold: logisticAutoThreshold,
-      threshold: logisticThreshold,
-      splitEnabled: enableTrainTestSplit,
-      trainRatio: trainSplitRatio / 100,
-      seed: splitSeed,
-      language: language === 'ar' ? 'ar' : 'en',
-    });
+    // أي استثناء غير متوقع (بيانات غريبة، ذاكرة، فئة واحدة في طيّة) يجب أن يظهر
+    // كرسالة مفهومة بدل أن يبدو الزر «لا يعمل» بلا أي أثر.
+    let built: ReturnType<typeof buildLogisticOutcome>;
+    try {
+      built = buildLogisticOutcome({
+        rows: records,
+        targetColumn: yAxisCol,
+        featureColumns: xAxisCols,
+        timeColumn,
+        autoTune: logisticAutoTune,
+        lambda: logisticLambda,
+        balanced: logisticBalanced,
+        autoThreshold: logisticAutoThreshold,
+        threshold: logisticThreshold,
+        splitEnabled: enableTrainTestSplit,
+        trainRatio: trainSplitRatio / 100,
+        seed: splitSeed,
+        language: language === 'ar' ? 'ar' : 'en',
+      });
+    } catch (err: any) {
+      const reason = language === 'ar'
+        ? `تعذّر تدريب النموذج اللوجستي: ${err?.message || 'خطأ غير متوقع'}`
+        : `Logistic training failed: ${err?.message || 'unexpected error'}`;
+      setStatusMessage(reason);
+      addLog(reason);
+      toast({ title: language === 'ar' ? 'تعذّر تدريب النموذج اللوجستي' : 'Logistic training failed', description: reason, variant: 'error' });
+      return;
+    }
 
     if (!built.ok) {
       const reason = language === 'ar' ? built.reasonAr : built.reasonEn;

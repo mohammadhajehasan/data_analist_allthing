@@ -224,17 +224,21 @@ export const AdvancedModelingPage: React.FC = () => {
     if (modelingRef.current) {
       modelingRef.current.calculateModel();
       const options = modelingRef.current.getSelectedOptions();
+      // المفاتيح تأتي xAxisCols (مصفوفة) وليس xAxisCol — كان الشريط يطبع X=undefined.
+      const features = Array.isArray(options.xAxisCols) ? options.xAxisCols.join(', ') : (options.xAxisCol ?? '—');
       setStatus(
         isAr
-          ? `جارٍ معالجة ${options.selectedType} (X=${options.xAxisCol}, Y=${options.yAxisCol})...`
-          : `Processing ${options.selectedType} (X=${options.xAxisCol}, Y=${options.yAxisCol})...`
+          ? `جارٍ معالجة ${options.selectedType} (X=${features}, Y=${options.yAxisCol ?? '—'})...`
+          : `Processing ${options.selectedType} (X=${features}, Y=${options.yAxisCol ?? '—'})...`
       );
 
+      // لا نعلن «نجاحًا» قبل أن يظهر أثر: النتيجة أو سبب الفشل يظهران في الاستوديو
+      // والتنبيهات. الرسالة القديمة كانت تقول «اكتمل بنجاح» حتى عند فشل التدريب.
       setTimeout(() => {
         setStatus(
           isAr
-            ? 'تم اكتمال تدريب وحساب النموذج بنجاح!'
-            : 'Model calculated and trained successfully!'
+            ? 'تم إطلاق التدريب — راجع النتائج أو سبب الفشل أسفل الاستوديو.'
+            : 'Training launched — check the results or the failure reason in the studio below.'
         );
       }, 800);
     }

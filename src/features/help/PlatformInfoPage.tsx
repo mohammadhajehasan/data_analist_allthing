@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 import { DecisionsGuide } from './DecisionsGuide';
+import { LogisticGuide } from './LogisticGuide';
 
 type Category = 'data' | 'analyze' | 'build' | 'automate' | 'govern' | 'help';
 
@@ -80,14 +81,14 @@ const PAGES: PageDoc[] = [
     en: 'Data modeling & relationships',
     icon: Workflow,
     category: 'data',
-    summaryAr: 'كشف المفاتيح الأساسية والأجنبية والعلاقات (1:1، 1:M، M:M) بين الجداول مع درجة ثقة.',
-    summaryEn: 'Detects primary/foreign keys and relationship cardinality between tables with a confidence score.',
-    howAr: 'يقرأ أسماء الأعمدة وأنواعها وعيّنات القيم، ويستنتج الروابط المحتملة، ثم يعرضها عليك للمراجعة قبل الاعتماد.',
-    howEn: 'It reads column names, types and value samples, infers likely links, and asks you to confirm before adopting them.',
-    stepsAr: ['اختر الجداول أو الشيتات', 'شغّل الكشف التلقائي', 'راجع كل رابط ودرجته وعدّل ما تراه', 'اعتمد النموذج'],
-    stepsEn: ['Pick the tables/sheets', 'Run auto-detection', 'Review each link and its confidence', 'Adopt the model'],
-    useAr: ['بناء طبقة بيانات موثوقة قبل التقارير', 'توثيق مخطط موروث غير موثّق'],
-    useEn: ['Building a trustworthy layer before reporting', 'Documenting a legacy schema'],
+    summaryAr: 'كشف المفاتيح والعلاقات (1:1، 1:M، M:M) بين الجداول، مع استوديو نمذجة إحصائية: انحدار خطي ومتعدد الحدود وRidge وK-Means وتصنيف لوجستي ثنائي.',
+    summaryEn: 'Detects keys and relationship cardinality between tables, plus a statistical studio: linear, polynomial, ridge, K-means and binary logistic classification.',
+    howAr: 'يقرأ أسماء الأعمدة وأنواعها وعيّنات القيم لاستنتاج الروابط، ويشغّل محرّكات النمذجة على الملف المرفوع محليًا: تقدير أوزان، تحقق تبادلي طبقي، مقاييس تصنيف، ونسب أرجحية مولّدة من الأعمدة نفسها.',
+    howEn: 'It reads column names, types and samples to infer links, and runs the modeling engines on the uploaded file locally: coefficient fitting, stratified cross-validation, classification metrics and odds ratios derived from your own columns.',
+    stepsAr: ['اختر الجداول أو الشيتات', 'شغّل الكشف التلقائي واعتمد النموذج', 'انتقل إلى تبويب «النمذجة الإحصائية والانحدار»', 'ارفع ملفك واختر الخوارزمية والهدف ثم درّب'],
+    stepsEn: ['Pick the tables/sheets', 'Run auto-detection and adopt the model', 'Open the “Statistical & Regression” tab', 'Upload your file, choose the algorithm and target, then train'],
+    useAr: ['بناء طبقة بيانات موثوقة قبل التقارير', 'توثيق مخطط موروث غير موثّق', 'تصنيف ثنائي (صالح/غير صالح)'],
+    useEn: ['Building a trustworthy layer before reporting', 'Documenting a legacy schema', 'Binary classification (potable/not potable)'],
   },
   {
     id: 'profiling',
@@ -282,12 +283,12 @@ const PAGES: PageDoc[] = [
     en: 'Reports & data stories',
     icon: FileText,
     category: 'automate',
-    summaryAr: 'قصص تنفيذية بفصول وملخص وتوصيات، مولّدة من بياناتك وقابلة للتصدير.',
-    summaryEn: 'Executive stories with chapters, summary and recommendations, generated from your data and exportable.',
-    howAr: 'يجمع المحرّك ملخصات الأعمدة والاتجاهات ثم يصوغها النموذج بنبرة تختارها، وكل رقم في القصة يجب أن يعود إلى بيانات المجموعة.',
-    howEn: 'The engine gathers column summaries and trends, then the model writes in your chosen tone; every number must trace back to the dataset.',
-    stepsAr: ['اختر مجموعة', 'اختر زاوية التحليل والنبرة', 'ولّد القصة', 'راجع الأرقام ثم صدّر'],
-    stepsEn: ['Pick a dataset', 'Choose the angle and tone', 'Generate the story', 'Verify the numbers, then export'],
+    summaryAr: 'قصص تنفيذية بفصول وملخص وتوصيات، مولّدة من بياناتك وقابلة للتصدير — مع استيراد رسوم بيانية من لوحات التحكم في التوليد اليدوي والذكاء الاصطناعي.',
+    summaryEn: 'Executive stories with chapters, summary and recommendations, generated from your data and exportable — plus importing dashboard charts in both manual and AI generation.',
+    howAr: 'يجمع المحرّك ملخصات الأعمدة والاتجاهات ثم يصوغها النموذج بنبرة تختارها، وكل رقم في القصة يعود إلى بيانات المجموعة. الرسوم المستوردة من لوحات التحكم تُعاد حساب سلاسلها من صفوف المجموعة نفسها (لا نسخ أرقام محفوظة)، وتُضم في وضع الذكاء الاصطناعي فصولًا مستقلة بعد فصول النموذج.',
+    howEn: 'The engine gathers column summaries and trends, then the model writes in your chosen tone; every number traces back to the dataset. Dashboard charts are recomputed from the same dataset rows (never copied stale numbers) and, in AI mode, appended as dedicated chapters after the model-written ones.',
+    stepsAr: ['اختر مجموعة', 'اختر زاوية التحليل والنبرة', 'أضف رسوم لوحات التحكم (اختياري)', 'ولّد القصة', 'راجع الأرقام ثم صدّر'],
+    stepsEn: ['Pick a dataset', 'Choose the angle and tone', 'Add dashboard charts (optional)', 'Generate the story', 'Verify the numbers, then export'],
     useAr: ['تقرير شهري للإدارة', 'ملخص لعميل أو فريق غير تقني'],
     useEn: ['A monthly management report', 'A summary for a non-technical client'],
   },
@@ -404,6 +405,39 @@ const GENERAL_TOOLS = [
   // و«تفسير النموذج» تبويب داخل المختبر لا يعمل من أي صفحة. كلاهما مذكور في مكانه.
   { ar: 'وضع التركيز (Zen)', en: 'Zen focus mode', detailAr: 'إخفاء كل ما ليس تحليلًا حين تحتاج انتباهًا كاملًا.', detailEn: 'Hides everything but the analysis when you need full attention.' },
   { ar: 'أعلام الميزات (Flags)', en: 'Feature flags', detailAr: 'تشغيل/إيقاف أجزاء من الواجهة أثناء التجربة أو الصيانة.', detailEn: 'Turn parts of the UI on/off during experiments or maintenance.' },
+];
+
+const WHATS_NEW = [
+  {
+    ar: 'التصنيف اللوجستي صار يعمل حتى مع بيانات صعبة',
+    en: 'Logistic classification now survives hard data',
+    detailAr: 'إن فشل الضبط التلقائي (فئة نادرة أو طيّة بفئة واحدة) يكمل التدريب بالتنظيم اليدوي ويُعلن السبب، وأي خطأ ملاءمة يظهر كرسالة عربية بدل زر صامت.',
+    detailEn: 'If automatic tuning fails (rare class or a single-class fold) training continues with manual regularization and explains why; any fitting error surfaces as a readable message instead of a silent button.',
+  },
+  {
+    ar: 'اتجاه الفئة الموجبة صار منطقيًا',
+    en: 'Positive-class direction is now intuitive',
+    detailAr: 'لافتات النفي («غير صالح»، «لا»، not/false) تُعامَل كفئة سالبة، فيبقى «صالح» هو الموجب حتى لو سبق أبجديًا — تنعكس معه قراءة Recall وF1.',
+    detailEn: 'Negating labels (“غير صالح”, “لا”, not/false) are treated as the negative class, so “potable” stays positive even when it sorts first — recall and F1 follow it.',
+  },
+  {
+    ar: 'استيراد رسوم لوحات التحكم في التقارير',
+    en: 'Dashboard charts inside reports',
+    detailAr: 'في التوليد اليدوي توجد قائمة «استيراد رسم من لوحة تحكم…» دائمًا، وفي توليد الذكاء الاصطناعي شرائح تثبيت الرسوم تُضم فصولًا مستقلة. السلاسل تُعاد حسابتها من صفوف المجموعة الحالية.',
+    detailEn: 'Manual generation always shows an “import a dashboard chart” picker, and AI generation offers chart-pinning chips appended as their own chapters. Series are recomputed from the current dataset rows.',
+  },
+  {
+    ar: 'قائمة النماذج تأتي من مفتاح المزوّد فعلًا',
+    en: 'Model lists come from the provider key',
+    detailAr: 'قائمة النموذج تُبنى من نماذج المزوّد المكتشفة (مع زر «جلب نماذج المزوّد بمفتاح الحساب»)، والاكتشاف يعمل للخوادم المحلية المتوافقة مع OpenAI بدون مفتاح.',
+    detailEn: 'The model list is built from discovered provider models (with a “fetch models with this account key” button), and discovery works for keyless OpenAI-compatible local servers too.',
+  },
+  {
+    ar: 'فحص Ollama يمر عبر الخادم فقط',
+    en: 'Ollama checks go through the server only',
+    detailAr: 'لم يعد المتصفح يتصل بـ localhost:11434 مباشرة (كان يطلق ERR_CONNECTION_REFUSED على النسخة المستضافة)، ولا يُطلق اكتشاف النماذج تلقائيًا لمزوّد عنوانه محلي على خادم سحابي.',
+    detailEn: 'The browser no longer calls localhost:11434 directly (it caused ERR_CONNECTION_REFUSED on the hosted build), and model discovery is skipped for localhost endpoints when the app itself is hosted.',
+  },
 ];
 
 const FAQ = [
@@ -637,6 +671,24 @@ export const PlatformInfoPage: React.FC = () => {
           })}
         </div>
       </section>
+
+      {/* ما الجديد: التعديلات التي لم تكن مشروحة في الكتالوج أعلاه */}
+      <section className="rounded-xl border border-[var(--cds-border-subtle)] bg-[var(--cds-layer-01)] p-5">
+        <h2 className="text-sm font-bold text-[var(--cds-text-01)]">
+          {isAr ? 'ما الجديد في هذا الإصدار' : 'What is new in this release'}
+        </h2>
+        <ul className="mt-3 grid gap-2 sm:grid-cols-2">
+          {WHATS_NEW.map((item) => (
+            <li key={item.en} className="rounded-lg bg-[var(--cds-layer-02)] p-3">
+              <p className="text-[11px] font-bold text-[var(--cds-text-01)]">{isAr ? item.ar : item.en}</p>
+              <p className="mt-1 text-[10px] leading-relaxed text-[var(--cds-text-02)]">{isAr ? item.detailAr : item.detailEn}</p>
+            </li>
+          ))}
+        </ul>
+      </section>
+
+      {/* دليل التصنيف اللوجستي — خطوة بخطوة على بيانات المياه */}
+      <LogisticGuide ar={isAr} />
 
       {/* شرح مفصّل لصفحة القرارات: تبويبًا وحقلًا، بأمثلة ولقطات من تجربة 250,000 صف */}
       <DecisionsGuide ar={isAr} />

@@ -64,6 +64,19 @@ describe('استخراج الهدف الثنائي', () => {
     expect(result.y).toEqual([1, 0, 1, 0]);
   });
 
+  it('يجعل لافتة النفي هي الفئة السالبة حتى لو سبقت أبجديًا', () => {
+    // «صالح» تسبق «غير صالح» في الترتيب العربي، فيجب ألا يصير الموجب هو «غير صالح».
+    const water = [
+      { potable: 'غير صالح' }, { potable: 'صالح' }, { potable: 'غير صالح' },
+    ];
+    const result = extractBinaryTarget(water, 'potable');
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.info.negativeLabel).toBe('غير صالح');
+    expect(result.info.positiveLabel).toBe('صالح');
+    expect(result.y).toEqual([0, 1, 0]);
+  });
+
   it('يفهم 0/1 كهدف ثنائي', () => {
     const numericRows = [{ y: 0 }, { y: 1 }, { y: '1' }, { y: '0' }];
     const result = extractBinaryTarget(numericRows, 'y');

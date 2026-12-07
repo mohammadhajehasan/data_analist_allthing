@@ -746,8 +746,18 @@ export function extractBinaryTarget(
     if (Number.isFinite(na) && Number.isFinite(nb)) return na - nb;
     return a.localeCompare(b, 'ar');
   });
-  const negativeLabel = numeric01 ? '0' : ordered[0];
-  const positiveLabel = numeric01 ? '1' : ordered[1];
+  // الترتيب الأبجدي العربي يضع «صالح» قبل «غير صالح»، فيصير الحدث الموجب هو
+  // «غير صالح» — عكس ما يتوقّعه القارئ. لذلك نُعطي لافتة النفي/FALSE الأولوية
+  // لتكون هي الفئة السالبة، فيبقى الموجب هو الحالة المرغوبة/الحدث المقصود.
+  const isNegativeLabel = (label: string): boolean =>
+    /^(غير|لا\s|ليس|بدون|مرفوض|فاشل|سيئ|ضعيف|ناقص|not\b|non[-\s]?|no$|false|negative|fail|bad|invalid|unsafe|dead|closed|churn)/i
+      .test(label.trim());
+  const negated = ordered.filter(isNegativeLabel);
+  const plain = ordered.filter((label) => !isNegativeLabel(label));
+  const polarityAdjusted = !numeric01 && negated.length === 1 && plain.length === 1;
+
+  const negativeLabel = numeric01 ? '0' : (polarityAdjusted ? negated[0] : ordered[0]);
+  const positiveLabel = numeric01 ? '1' : (polarityAdjusted ? plain[0] : ordered[1]);
   const y = values.map((value) => (value === positiveLabel ? 1 : 0));
   const positives = y.filter((value) => value === 1).length;
 
@@ -1019,13 +1029,40 @@ export function buildLogisticOutcome(
   let lambda = Math.max(0, options.lambda);
   let balanced = options.balanced;
 
-  if (options.autoTune) {
-    tuning = tuneLogistic(trainX, trainY, { folds: options.folds, seed: options.seed });
-    lambda = tuning.best.lambda;
-    balanced = tuning.best.balanced;
+  if (new Set(trainY).size < 2) {
+    return {
+      ok: false,
+      reasonAr: 'عينة التدريب وقعت في فئة واحدة؛ عطّل التقسيم أو أضف صفوفًا.',
+      reasonEn: 'The training split fell into a single class; disable the split or add rows.',
+    };
   }
 
-  const fit = fitLogistic(trainX, trainY, { lambda, balanced });
+  // فشل الضبط التلقائي (فئة نادرة، طيّة بفئة واحدة، انفصال تام…) كان يُسقط
+  // التدريب كله. الآن نكمل بالتنظيم اليدوي ونشرح سبب التعطيل في التحذيرات.
+  let tuningWarning: string | null = null;
+  if (options.autoTune) {
+    try {
+      tuning = tuneLogistic(trainX, trainY, { folds: options.folds, seed: options.seed });
+      lambda = tuning.best.lambda;
+      balanced = tuning.best.balanced;
+    } catch (err: any) {
+      tuning = null;
+      tuningWarning = language === 'ar'
+        ? `تعذّر الضبط التلقائي (${err?.message || 'سبب غير معروف'}); دُرِّب النموذج بالتنظيم اليدوي λ=${lambda.toFixed(4)}${balanced ? ' مع موازنة الفئات' : ''}.`
+        : `Automatic tuning failed (${err?.message || 'unknown reason'}); trained with manual λ=${lambda.toFixed(4)}${balanced ? ' and class weighting' : ''}.`;
+    }
+  }
+
+  let fit: FittedLogistic;
+  try {
+    fit = fitLogistic(trainX, trainY, { lambda, balanced });
+  } catch (err: any) {
+    return {
+      ok: false,
+      reasonAr: `تعذّر تقدير الأوزان: ${err?.message || 'خطأ في الملاءمة'} — جرّب تنظيمًا أعلى أو ميزات أقل.`,
+      reasonEn: `Could not fit weights: ${err?.message || 'fitting error'} — try stronger regularization or fewer features.`,
+    };
+  }
 
   const trainProbabilities = predictProbabilities(trainX, fit);
   const threshold = options.autoThreshold && tuning
@@ -1038,13 +1075,7 @@ export function buildLogisticOutcome(
     : undefined;
 
   const warnings = describeFitWarnings(fit, info, encoder, language);
-  if (new Set(trainY).size < 2) {
-    return {
-      ok: false,
-      reasonAr: 'عينة التدريب وقعت في فئة واحدة؛ عطّل التقسيم أو أضف صفوفًا.',
-      reasonEn: 'The training split fell into a single class; disable the split or add rows.',
-    };
-  }
+  if (tuningWarning) warnings.unshift(tuningWarning);
 
   const series = buildForecastPeriods(
     keptRows,
