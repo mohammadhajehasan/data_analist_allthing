@@ -13,17 +13,25 @@ export default defineConfig(() => {
       },
     },
     build: {
-      // حزمة واحدة 4.2MB كانت تُحمّل كل المكتبات قبل أول رسم. تقسيمها يسمح
-      // للمتصفح بتخزين مكتبات ثابتة وإظهار الواجهة أثناء تحميل الرسوم.
+      // Plotly (~4MB) هو الأثقل. كان يُجمَع مع recharts/d3 في حزمة واحدة، ثم
+      // صار فصله يدويًّا يخلق دورة بين الحزم (vendor → charts) تُجمّد المكتبة
+      // قبل تهيئتها وتمنع الواجهة من الإقلاع. لذلك:
+      //  - Plotly فقط في حزمة مستقلة تُطلب عبر LazyPlot عند أول رسم فعلي.
+      //  - recharts/d3 يبقيان في الرسم الذي يشتقه Rollup من حزم الصفحات، فلا
+      //    يُحمّل Plotly في صفحة ترسم بـrecharts وحدها.
       rollupOptions: {
         output: {
           manualChunks(id) {
             if (!id.includes('node_modules')) return undefined;
-            if (/[\\/]node_modules[\\/](react|react-dom|scheduler)[\\/]/.test(id)) return 'vendor-react';
+            if (/[\\/]node_modules[\\/](react|react-dom|scheduler|react-is)[\\/]/.test(id)) return 'vendor-react';
             if (id.includes('lucide-react')) return 'vendor-icons';
-            if (/plotly|recharts|d3/.test(id)) return 'vendor-charts';
-            if (/xlsx|papaparse|sql-formatter|sql\.js/.test(id)) return 'vendor-data';
-            return 'vendor';
+            // مسارات مؤكّدة (package root) وإلا فإن `sql\.js` يلتقط prism-sql.js
+            // ويفصل مكوّن Prism عن نواة prismjs فينهار عند أول تحميل.
+            if (/[\\/]node_modules[\\/](xlsx|papaparse|sql-formatter|sql\.js)[\\/]/.test(id)) return 'vendor-data';
+            // react-plotly.js يُستورد ديناميكيًّا من LazyPlot فقط، وplotly.js هو
+            // جسمه الأكبر؛ كلاهما في حزمة لا تُطلب إلا حين يُرسم مخطط Plotly.
+            if (/[\\/]node_modules[\\/](plotly\.js|plotly\.js-dist|react-plotly\.js)[\\/]/.test(id)) return 'vendor-plotly';
+            return undefined;
           },
         },
       },
