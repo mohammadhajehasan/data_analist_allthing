@@ -12,6 +12,9 @@ const ph = vi.hoisted(() => ({
 
 vi.mock('posthog-js', () => ({ default: ph }));
 
+/** الـSDK يُستورد ديناميكيًّا — ننتظر مهمة صغيرة حتى يكتمل التحميل والمهلة. */
+const flush = () => new Promise(resolve => setTimeout(resolve, 0));
+
 /** Fresh module per test: the project key is read once at import time. */
 async function loadService(projectKey = 'phc_test_key') {
   vi.resetModules();
@@ -29,6 +32,7 @@ describe('analyticsService — PostHog consent gate', () => {
     const svc = await loadService();
     svc.initAnalytics();
     svc.captureAnalyticsEvent('feature_viewed', { feature: 'datasets' });
+    await flush();
 
     expect(ph.init).toHaveBeenCalledTimes(1);
     expect(ph.init.mock.calls[0][1]).toMatchObject({
@@ -47,6 +51,7 @@ describe('analyticsService — PostHog consent gate', () => {
 
     svc.identifyAnalyticsUser({ id: 'user-1', email: 'analyst@example.com', role: 'analyst' });
     svc.captureAnalyticsEvent('sign_in_completed', { method: 'password' });
+    await flush();
 
     expect(ph.identify).toHaveBeenCalledWith(
       'user-1',
@@ -59,13 +64,16 @@ describe('analyticsService — PostHog consent gate', () => {
     localStorage.setItem('carbon_analytics_consent', 'granted');
     const svc = await loadService();
     svc.initAnalytics();
+    await flush();
     svc.setAnalyticsConsent('denied');
+    await flush();
 
     expect(localStorage.getItem('carbon_analytics_consent')).toBe('denied');
     expect(ph.opt_out_capturing).toHaveBeenCalled();
 
     vi.clearAllMocks();
     svc.captureAnalyticsEvent('feature_viewed', { feature: 'reports' });
+    await flush();
     expect(ph.capture).not.toHaveBeenCalled();
   });
 
@@ -77,6 +85,7 @@ describe('analyticsService — PostHog consent gate', () => {
     svc.initAnalytics();
     svc.captureAnalyticsEvent('sign_in_completed');
     svc.identifyAnalyticsUser({ id: 'user-1' });
+    await flush();
 
     expect(ph.init).not.toHaveBeenCalled();
     expect(ph.capture).not.toHaveBeenCalled();
@@ -86,9 +95,11 @@ describe('analyticsService — PostHog consent gate', () => {
   it('links a user known before consent as soon as consent is granted', async () => {
     const svc = await loadService();
     svc.identifyAnalyticsUser({ id: 'user-2', role: 'admin' });
+    await flush();
     expect(ph.identify).not.toHaveBeenCalled();
 
     svc.setAnalyticsConsent('granted');
+    await flush();
 
     expect(ph.identify).toHaveBeenCalledWith(
       'user-2',
@@ -100,7 +111,9 @@ describe('analyticsService — PostHog consent gate', () => {
   it('clears the PostHog identity on sign-out', async () => {
     const svc = await loadService();
     svc.initAnalytics();
+    await flush();
     svc.resetAnalytics();
+    await flush();
     expect(ph.reset).toHaveBeenCalled();
   });
 });

@@ -1,4 +1,4 @@
-import React, { useState, useRef, useEffect } from 'react';
+import React, { useState, useRef, useEffect, lazy, Suspense } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import { useApp } from '../../context/AppContext';
 import { SessionsManagerModal } from './SessionsManagerModal';
@@ -29,7 +29,10 @@ import {
   KeyRound,
 } from 'lucide-react';
 import { THEME_OPTIONS, DashboardLayoutModal } from '../dashboards/DashboardLayoutModal';
-import { LocalCsvImportModal } from '../datasets/LocalCsvImportModal';
+// نافذة استيراد CSV/Excel تسحب xlsx (~760KB) — تُحمّل عند فتحها فقط، لا عند إقلاع الواجهة.
+const LocalCsvImportModal = lazy(() =>
+  import('../datasets/LocalCsvImportModal').then(m => ({ default: m.LocalCsvImportModal }))
+);
 import { AIModelSelector } from '../ai/AIModelSelector';
 import { SonificationToggle } from '../common/SonificationToggle';
 import { NotificationBell } from './NotificationBell';
@@ -700,11 +703,15 @@ export const Header: React.FC<{ onOpenFlags: () => void }> = ({ onOpenFlags }) =
         onClose={() => setShowLayoutModal(false)}
       />
 
-      {/* Local Zero-Upload CSV Ingestion Modal */}
-      <LocalCsvImportModal
-        isOpen={showCsvModal}
-        onClose={() => setShowCsvModal(false)}
-      />
+      {/* Local Zero-Upload CSV Ingestion Modal — chunk يُطلب عند أول فتح فقط */}
+      {showCsvModal && (
+        <Suspense fallback={null}>
+          <LocalCsvImportModal
+            isOpen
+            onClose={() => setShowCsvModal(false)}
+          />
+        </Suspense>
+      )}
     </header>
   );
 };

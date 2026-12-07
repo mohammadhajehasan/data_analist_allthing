@@ -11,10 +11,24 @@
  *    handles user datasets, so only the explicit events below leave the browser.
  *  - Analytics must never break the product — every SDK call is guarded.
  */
-// The SDK is bundled eagerly, but every call in this module sits behind the
-// project-key and consent checks below, so an unconfigured build never talks
-// to PostHog.
-import posthog from 'posthog-js';
+// The SDK itself is imported on demand (first configured + consented action):
+// posthog-js is ~50KB gzip of boot weight that an unconfigured or not-yet-
+// consented session never needs. Calls made before the import resolves are
+// simply not sent — nothing in the product depends on them.
+type PostHogClient = typeof import('posthog-js').default;
+
+let sdk: PostHogClient | null = null;
+let sdkLoad: Promise<PostHogClient | null> | null = null;
+
+function loadSdk(): Promise<PostHogClient | null> {
+  if (sdk) return Promise.resolve(sdk);
+  if (!sdkLoad) {
+    sdkLoad = import('posthog-js')
+      .then(mod => { sdk = mod.default; return sdk; })
+      .catch(() => { sdkLoad = null; return null; });
+  }
+  return sdkLoad;
+}
 
 const CONSENT_STORAGE_KEY = 'carbon_analytics_consent';
 const DEFAULT_API_HOST = 'https://us.i.posthog.com';
@@ -74,11 +88,12 @@ export function getAnalyticsConsent(): AnalyticsConsent | null {
  * Create the PostHog client once per page load. Capturing starts opted-out;
  * consent (if already granted) switches it on in the `loaded` callback.
  */
-export function initAnalytics(): void {
+/** Initialise the client that has already been imported (idempotent). */
+function initSdk(ph: PostHogClient): void {
   if (initialized || !isAnalyticsConfigured()) return;
   initialized = true;
   try {
-    posthog.init(projectKey, {
+    ph.init(projectKey, {
       api_host: apiHost,
       persistence: 'localStorage',
       person_profiles: 'identified_only',
@@ -96,6 +111,21 @@ export function initAnalytics(): void {
   }
 }
 
+export function initAnalytics(): void {
+  if (initialized || !isAnalyticsConfigured()) return;
+  void loadSdk().then(ph => { if (ph) initSdk(ph); });
+}
+
+/** Run `fn` with the loaded+initialised client, if analytics is configured. */
+function withSdk(fn: (ph: PostHogClient) => void): void {
+  if (!isAnalyticsConfigured()) return;
+  void loadSdk().then(ph => {
+    if (!ph) return;
+    initSdk(ph);
+    try { fn(ph); } catch { /* analytics must never break the product */ }
+  });
+}
+
 /**
  * Record the analytics choice and apply it to the running client. Granting
  * consent mid-session links the events captured from then on to the account
@@ -108,25 +138,15 @@ export function setAnalyticsConsent(decision: AnalyticsConsent): void {
     /* private mode: the choice lasts for this page only */
   }
   if (decision === 'granted') {
-    initAnalytics();
-    if (initialized) {
-      try {
-        posthog.opt_in_capturing();
-      } catch {
-        /* ignore */
-      }
-    }
-    if (pendingUser) identifyAnalyticsUser(pendingUser);
-    captureAnalyticsEvent(ANALYTICS_EVENTS.consentGranted);
+    withSdk(ph => {
+      ph.opt_in_capturing();
+      if (pendingUser) identifyAnalyticsUser(pendingUser);
+      captureAnalyticsEvent(ANALYTICS_EVENTS.consentGranted);
+    });
     return;
   }
-  if (initialized) {
-    try {
-      posthog.opt_out_capturing();
-    } catch {
-      /* ignore */
-    }
-  }
+  // لا نحمّل الـSDK فقط لرفض التتبع: إن لم يكن محمّلًا فهو لا يجمع شيئًا أصلًا.
+  if (sdk) withSdk(ph => ph.opt_out_capturing());
 }
 
 /**
@@ -137,22 +157,19 @@ export function identifyAnalyticsUser(user: AnalyticsUser): void {
   if (!user.id) return;
   pendingUser = user;
   if (!isAnalyticsConfigured() || getAnalyticsConsent() !== 'granted') return;
-  initAnalytics();
   const personProperties: Record<string, string> = {};
   if (user.email) personProperties.email = user.email;
   if (user.name) personProperties.name = user.name;
   if (user.role) personProperties.role = user.role;
-  try {
-    posthog.identify(user.id, {
+  withSdk(ph => {
+    ph.identify(user.id, {
       $set: personProperties,
       // Retain the first role ever seen: retention and cohort insights stay
       // stable when an account is later promoted to admin.
       $set_once: user.role ? { initial_role: user.role } : {},
       role: user.role,
     });
-  } catch {
-    /* ignore */
-  }
+  });
 }
 
 /** Capture one product event. No-ops when analytics is not configured/consented. */
@@ -161,14 +178,9 @@ export function captureAnalyticsEvent(
   properties: Record<string, unknown> = {},
 ): void {
   if (!isAnalyticsConfigured() || getAnalyticsConsent() !== 'granted') return;
-  initAnalytics();
-  try {
-    // `properties` only ever carries screen ids, outcomes and step numbers —
-    // never the contents of a user's dataset.
-    posthog.capture(event, properties);
-  } catch {
-    /* ignore */
-  }
+  // `properties` only ever carries screen ids, outcomes and step numbers —
+  // never the contents of a user's dataset.
+  withSdk(ph => ph.capture(event, properties));
 }
 
 /**
@@ -182,10 +194,6 @@ export function captureFeatureViewed(feature: string): void {
 /** Clear the PostHog identity on sign-out / session expiry. */
 export function resetAnalytics(): void {
   pendingUser = null;
-  if (!initialized) return;
-  try {
-    posthog.reset();
-  } catch {
-    /* ignore */
-  }
+  if (!sdk) return;
+  withSdk(ph => ph.reset());
 }
