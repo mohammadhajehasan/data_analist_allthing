@@ -361,7 +361,8 @@ function validateImageData(imageData: string | null | undefined): string | null 
   if (typeof imageData !== 'string' || !imageData.startsWith('data:')) {
     throw new Error('الصورة يجب أن تكون بصيغة data URL');
   }
-  const match = /^data:([^;,]+);base64,(.+)$/s.exec(imageData);
+  // يُسمح بمعاملات الوسائط بعد الـMIME (مثل data:image/png;charset=utf-8;base64,...)
+  const match = /^data:([^;,]+)(?:;[^;,]+)*;base64,(.+)$/s.exec(imageData);
   if (!match) throw new Error('صيغة الصورة غير صالحة');
   const [, mime, b64] = match;
   if (!ALLOWED_IMAGE_MIME.test(mime)) throw new Error('نوع الصورة غير مدعوم (PNG/JPEG/WEBP فقط)');
@@ -384,7 +385,9 @@ function validateAudioData(audioData: string | null | undefined): string | null 
   if (typeof audioData !== 'string' || !audioData.startsWith('data:')) {
     throw new Error('التسجيل الصوتي يجب أن يكون بصيغة data URL');
   }
-  const match = /^data:([^;,]+);base64,(.+)$/s.exec(audioData);
+  // MediaRecorder يُنتج data:audio/webm;codecs=opus;base64,... — معامل codecs جزء
+  // من الوسم لا من الـbase64، ورفضه كان يُفشل إرسال كل تسجيل صوتي.
+  const match = /^data:([^;,]+)(?:;[^;,]+)*;base64,(.+)$/s.exec(audioData);
   if (!match) throw new Error('صيغة التسجيل الصوتي غير صالحة');
   const [, mime, b64] = match;
   if (!ALLOWED_AUDIO_MIME.test(mime)) throw new Error('نوع التسجيل غير مدعوم (WEBM/OGG/MP4/WAV فقط)');

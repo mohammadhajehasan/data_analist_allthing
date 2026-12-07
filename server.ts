@@ -147,7 +147,8 @@ app.use(helmet({
       connectSrc: ["'self'", 'http://localhost:11434', 'http://127.0.0.1:11434', 'https://*.openrouter.ai', 'https://*.googleapis.com'],
       fontSrc:    ["'self'", 'data:', 'https://fonts.gstatic.com'],
       objectSrc:  ["'none'"],
-      mediaSrc:   ["'self'"],
+      // التسجيلات الصوتية للمناقشات تُخزّن كـdata URL داخل الرسالة وتُشغّل عبر <audio src>.
+      mediaSrc:   ["'self'", 'data:', 'blob:'],
       frameSrc:   ["'none'"],
     },
   },
