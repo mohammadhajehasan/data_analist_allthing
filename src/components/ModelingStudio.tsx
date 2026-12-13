@@ -2626,14 +2626,20 @@ metrics: {
 
     const isUsingCvPreds = Boolean(result.cvInfo && (useCvPredictions || result.isCvPredicting));
 
+    // البحث في مصفوفة الفهرس بـ Array.includes لكل صف يجعل التكلفة تربيعية:
+    // 250 ألف صف × 175 ألف فهرس يستغرق ~38 ثانية ويتجمد الخيط الرئيسي.
+    // Set يعطي نفس النتيجة في أجزاء من الثانية.
+    const trainIndexSet = splitIndices ? new Set(splitIndices.train) : null;
+    const testIndexSet = splitIndices ? new Set(splitIndices.test) : null;
+
     return data.map((d, idx) => {
       const standardPred = result.predict(d.features);
       const oofEntry = oofMap.get(d.index);
       const effectivePred = (isUsingCvPreds && oofEntry) ? oofEntry.predicted : standardPred;
       const residual = d.y - effectivePred;
       const absErrorPercent = d.y !== 0 ? Math.abs((residual / d.y) * 100) : 0;
-      const isTest = splitIndices ? splitIndices.test.includes(idx) : false;
-      const isTrain = splitIndices ? splitIndices.train.includes(idx) : true;
+      const isTest = testIndexSet ? testIndexSet.has(idx) : false;
+      const isTrain = trainIndexSet ? trainIndexSet.has(idx) : true;
 
       return {
         index: d.index,
@@ -3205,6 +3211,10 @@ metrics: {
     // Default: Fit Curve View
     if ((selectedType === 'linear' || selectedType === 'polynomial' || selectedType === 'ridge') && result) {
       const sortedData = [...data].sort((a, b) => a.x - b.x);
+      // نفس عينة سحابة البيانات: منحنى بكل الصفوف يرسم 250 ألف عنصر SVG ويجمّد الصفحة.
+      const fitData = sampleStride === 1
+        ? sortedData
+        : sortedData.filter((_, index) => index % sampleStride === 0);
       
       let curveX: number[] = [];
       let curveY: number[] = [];
@@ -3225,24 +3235,34 @@ metrics: {
         }
       } else {
         // Multi-feature: plot prediction against primary X feature
-        curveX = sortedData.map(d => d.x);
-        curveY = sortedData.map(d => result.predict(d.features));
+        curveX = fitData.map(d => d.x);
+        curveY = fitData.map(d => result.predict(d.features));
         if (showTrueFunction && trueFunctionFormula) {
-          trueY = sortedData.map(d => evaluateTrueFunction(trueFunctionFormula, d.x, d.features));
+          trueY = fitData.map(d => evaluateTrueFunction(trueFunctionFormula, d.x, d.features));
         }
       }
 
       let dataTraces: any[] = [];
       if (result.splitInfo?.enabled && splitIndices) {
-        const trainPoints = data.filter((_, idx) => splitIndices.train.includes(idx));
-        const testPoints = data.filter((_, idx) => splitIndices.test.includes(idx));
+        // Set + خطوة عينة: Array.includes على كل صف تكلفتها تربيعية، ورسم كل
+        // الصفوف كعناصر SVG يجمّد المتصفح. العدّاد المعروض يبقى العدد الحقيقي.
+        const trainIndexSet = new Set(splitIndices.train);
+        const testIndexSet = new Set(splitIndices.test);
+        const traceStride = data.length > MAX_PLOT_POINTS ? Math.ceil(data.length / MAX_PLOT_POINTS) : 1;
+        const trainPoints: typeof data = [];
+        const testPoints: typeof data = [];
+        for (let i = 0; i < data.length; i += traceStride) {
+          const point = data[i];
+          if (testIndexSet.has(i)) testPoints.push(point);
+          else if (trainIndexSet.has(i)) trainPoints.push(point);
+        }
 
         dataTraces.push({
           x: trainPoints.map(d => d.x),
           y: trainPoints.map(d => d.y),
           mode: 'markers' as const,
-          type: 'scatter' as const,
-          name: language === 'ar' ? `بيانات التدريب داخل العينة (${trainPoints.length})` : `Train Set: In-Sample (${trainPoints.length})`,
+          type: markerTraceType as 'scatter' | 'scattergl',
+          name: language === 'ar' ? `بيانات التدريب داخل العينة (${splitIndices.train.length})` : `Train Set: In-Sample (${splitIndices.train.length})`,
           marker: { size: 8, color: '#2563eb', symbol: 'circle', opacity: 0.85 }
         });
 
@@ -3250,8 +3270,8 @@ metrics: {
           x: testPoints.map(d => d.x),
           y: testPoints.map(d => d.y),
           mode: 'markers' as const,
-          type: 'scatter' as const,
-          name: language === 'ar' ? `بيانات الاختبار خارج العينة (${testPoints.length})` : `Test Set: Out-of-Sample (${testPoints.length})`,
+          type: markerTraceType as 'scatter' | 'scattergl',
+          name: language === 'ar' ? `بيانات الاختبار خارج العينة (${splitIndices.test.length})` : `Test Set: Out-of-Sample (${splitIndices.test.length})`,
           marker: { size: 9, color: '#10b981', symbol: 'diamond', opacity: 0.95, line: { color: '#047857', width: 1.5 } }
         });
       } else {
@@ -3264,7 +3284,7 @@ metrics: {
           x: curveX,
           y: curveY,
           mode: xAxisCols.length === 1 ? 'lines' : 'markers+lines',
-          type: 'scatter',
+          type: xAxisCols.length === 1 ? 'scatter' : markerTraceType,
           name: language === 'ar' ? `منحنى النموذج الحالي (${result.type} Deg ${result.degree || 1} Fit)` : `Active Model Fit (${result.type} d=${result.degree || 1})`,
           line: { color: '#dc2626', width: 3 }
         }
