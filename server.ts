@@ -23,6 +23,12 @@ import {
   deleteUserAiKey,
 } from './server/aiProviderSecrets';
 import { getDbHealth, one as dbOne } from './server/turso';
+import {
+  ROUTERPLUS_DEFAULT_MODEL,
+  isRouterPlusConfigured,
+  routerPlusChat,
+  routerPlusListModels,
+} from './server/routerplus';
 import { registerAnalystRoutes } from './server/analystRoutes';
 import { registerDecisionRoutes } from './server/decisionRoutes';
 import {
@@ -282,7 +288,7 @@ function isPlaceholderApiKey(key: string): boolean {
 // callers fall back to a per-IP bucket. Admins are unlimited by default
 // (AI_SERVER_ADMIN_DAILY_LIMIT=0), regular users: AI_SERVER_DAILY_LIMIT (100).
 // ---------------------------------------------------------------------------
-const SERVER_KEY_ENV_VARS = ['GEMINI_API_KEY', 'OPENROUTER_API_KEY', 'DEEPSEEK_API_KEY', 'QWEN_API_KEY', 'CUSTOM_OPENAI_API_KEY'];
+const SERVER_KEY_ENV_VARS = ['GEMINI_API_KEY', 'OPENROUTER_API_KEY', 'DEEPSEEK_API_KEY', 'QWEN_API_KEY', 'CUSTOM_OPENAI_API_KEY', 'ROUTERPLUS_API_KEY'];
 
 function hasRealServerAiKey(): boolean {
   return SERVER_KEY_ENV_VARS.some((name) => {
@@ -509,12 +515,12 @@ async function callUniversalAI(params: {
   const startTime = Date.now();
   const provider = (params.provider || 'gemini').toLowerCase();
   // FreeLLMAPI: بدون نموذج محدد يستخدم نماذج موجّهه الذكي "auto"
-  const rawModel = params.model || (provider === 'freellmapi' ? 'auto' : 'gemini-3.8-flash');
+  const rawModel = params.model || (provider === 'freellmapi' ? 'auto' : provider === 'routerplus' ? ROUTERPLUS_DEFAULT_MODEL : 'gemini-3.8-flash');
   // Strip provider prefix if present (e.g. "ollama/qwen2.5-coder:7b" -> "qwen2.5-coder:7b").
   // Ollama model names may legitimately contain '/' (namespaced repos like
   // "maternion/spark-x2.5-heretic:4b"), so only strip a *known provider* prefix —
   // stripping the first path segment of any name broke those models with 404.
-  const PROVIDER_PREFIXES = ['ollama/', 'qwen/', 'deepseek/', 'freellmapi/', 'openrouter/'];
+  const PROVIDER_PREFIXES = ['ollama/', 'qwen/', 'deepseek/', 'freellmapi/', 'openrouter/', 'routerplus/'];
   const matchedPrefix = PROVIDER_PREFIXES.find(p => rawModel.toLowerCase().startsWith(p));
   let modelName = matchedPrefix ? rawModel.slice(matchedPrefix.length) : rawModel;
   // FreeLLMAPI: النموذج الافتراضي للتطبيق (gemini-3.8-flash) غير موجود في فهرست
@@ -523,7 +529,29 @@ async function callUniversalAI(params: {
     modelName = 'auto';
   }
 
-  // 0. Respan Gateway (opt-in via RESPAN_GATEWAY_ENABLED / RESPAN_GATEWAY_URL).
+  // 0. RouterPlus gateway (ROUTERPLUS_API_KEY) — one key for the major model
+  // families. The key stays in this process. A 429 insufficient_quota stops the
+  // call and asks a human to add credit: a retry or a silent fall back to another
+  // provider would hide the real problem.
+  if (provider === 'routerplus') {
+    const result = await routerPlusChat({
+      model: modelName,
+      prompt: params.prompt,
+      systemInstruction: params.systemInstruction,
+      jsonMode: params.jsonMode,
+      maxTokens: params.maxTokens,
+      timeoutMs: params.timeoutMs,
+      apiKey: params.apiKey,
+    });
+    return {
+      text: result.text,
+      modelUsed: result.modelUsed,
+      durationMs: result.durationMs,
+      isLocal: false,
+    };
+  }
+
+  // 0b. Respan Gateway (opt-in via RESPAN_GATEWAY_ENABLED / RESPAN_GATEWAY_URL).
   // One loopback endpoint routes the call to the vendor that owns the model and
   // translates between the OpenAI, Anthropic and Gemini formats. Skipped for
   // Ollama (local and free) and when the caller brings their own provider key
@@ -821,6 +849,7 @@ app.get('/api/health', async (_req, res) => {
     envKeyIsReal(process.env.DEEPSEEK_API_KEY) ? 'deepseek' : '',
     envKeyIsReal(process.env.OPENROUTER_API_KEY) ? 'openrouter' : '',
     envKeyIsReal(process.env.QWEN_API_KEY) ? 'qwen' : '',
+    isRouterPlusConfigured() ? 'routerplus' : '',
     (envKeyIsReal(process.env.CUSTOM_OPENAI_API_KEY) && process.env.CUSTOM_OPENAI_ENDPOINT) ? 'custom_openai' : '',
   ].filter(Boolean);
   // المحرك المحلي: إن لم توجد مفاتيح سحابية، فحالة Ollama هي ما يحدّد هل التوليد متاح أصلاً.
@@ -1916,6 +1945,7 @@ app.post('/api/ai/fetch-models', async (req, res) => {
       gemini: process.env.GEMINI_API_KEY,
       custom_openai: process.env.CUSTOM_OPENAI_API_KEY,
       freellmapi: process.env.FREELLMAPI_API_KEY,
+      routerplus: process.env.ROUTERPLUS_API_KEY,
     };
     apiKey = envKeys[provider];
   }
@@ -2013,6 +2043,21 @@ app.post('/api/ai/fetch-models', async (req, res) => {
               capabilities: ['nl2sql', 'reasoning', 'optimization'],
             }));
         }
+        break;
+      }
+
+      case 'routerplus': {
+        // Ids come from the live RouterPlus catalog: the gateway never
+        // substitutes a model, so an invented id is a 404.
+        const catalog = await routerPlusListModels(apiKey);
+        models = catalog.map((m) => ({
+          id: `routerplus/${m.id}`,
+          name: m.name,
+          isFree: false,
+          costPer1kTokens: 0,
+          contextWindow: m.contextWindow || 32768,
+          capabilities: ['nl2sql', 'reasoning', 'optimization'],
+        }));
         break;
       }
 
