@@ -763,8 +763,14 @@ export function buildForecast(params: {
   const trends: { slope: number; intercept: number; binary: boolean; min: number; max: number }[] = [];
   for (let f = 0; f < featureCount; f += 1) {
     const values = rows.map((row) => row.features[f]);
-    const min = Math.min(...values);
-    const max = Math.max(...values);
+    // Math.min(...values) يفكّك 250 ألف قيمة كوسائط وينفجر المكدس، فتسقط لوحة
+    // التوقع كاملة بعد كل تدريب. المرور المباشر آمن على أي حجم.
+    let min = Infinity;
+    let max = -Infinity;
+    for (let i = 0; i < values.length; i += 1) {
+      if (values[i] < min) min = values[i];
+      if (values[i] > max) max = values[i];
+    }
     const binary = values.every((v) => Number.isInteger(v)) && max - min <= 1;
     const { slope, intercept } = linearTrend(values);
     trends.push({ slope, intercept, binary, min, max });

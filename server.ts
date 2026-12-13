@@ -126,7 +126,10 @@ const PORT = Number(process.env.PORT) || 3000; // cloud platforms inject PORT
 
 app.set('trust proxy', 1); // وراء وكيل Render/proxy: req.ip = IP العميل الحقيقي وليس الـ proxy
 
-app.use(express.json({ limit: '10mb' }));
+// سقف الجسم أكبر من سقف المجموعة الواحدة (10 م.ب افتراضيًا) لأن رفع مجموعة
+// كبيرة يرسل الصفوف كاملة في طلب واحد؛ سقف 10 م.ب كان يرفض ملفات CSV متوسطة
+// الحجم (نحو 150 ألف صف) فتبقى في المتصفح وحده ثم تختفي بعد التحديث.
+app.use(express.json({ limit: process.env.API_BODY_LIMIT || '64mb' }));
 app.use(express.urlencoded({ extended: false, limit: '10mb' }));
 
 // ---------------------------------------------------------------------------
@@ -3416,7 +3419,10 @@ ${formatEvidenceForPrompt(proactiveEvidence)}`;
 
       // لقطة أساس تُحفظ مع التقرير ليصير «حيًّا»: صفحة التقرير تقارن البيانات
       // الحالية بها بدل «لم يُلتقط أساس… أُنشئ بواسطة المساعد».
-      if (asksForReport(String(message || ''))) {
+      // الشرط على الردّ نفسه لا على صياغة سؤال المستخدم: المساعد ينشئ تقريرًا
+      // أحيانًا من طلب غير صريح («حلّل لي المياه»)، فيبقى الرد بلا أساس ويظهر
+      // «لم يُلتقط أساس… أُنشئ بواسطة المساعد» في صفحة التقارير.
+      if (hasCreateReportAction(replyForUser) || asksForReport(String(message || ''))) {
         const baseline = buildReportBaseline(rowsForReport, sourceColumns);
         const withBaseline = attachReportBaseline(replyForUser, baseline);
         if (withBaseline.attached) {

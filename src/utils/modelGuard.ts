@@ -89,8 +89,14 @@ export function auditFeatures(
     // A constant column carries no information but inflates the model's
     // parameter count (and with it the adjusted R² penalty).
     if (numeric.length >= 3) {
-      const min = Math.min(...numeric);
-      const max = Math.max(...numeric);
+      // Math.min(...numeric) يفكّك العمود كوسائط وينفجر المكدس على 250 ألف صف
+      // (RangeError: Maximum call stack size exceeded)، فيتوقف التدريب قبل أن يبدأ.
+      let min = Infinity;
+      let max = -Infinity;
+      for (let k = 0; k < numeric.length; k += 1) {
+        if (numeric[k] < min) min = numeric[k];
+        if (numeric[k] > max) max = numeric[k];
+      }
       if (max - min <= Math.abs(max) * 1e-12 + 1e-12) {
         findings.push({ kind: 'constant-feature', severity: 'medium', columns: [column] });
       }

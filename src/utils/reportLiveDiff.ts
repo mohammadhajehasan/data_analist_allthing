@@ -24,6 +24,22 @@ const isNumericColumn = (column: any, rows: Array<Record<string, any>>): boolean
 
 const sum = (values: number[]): number => values.reduce((total, value) => total + value, 0);
 
+/**
+ * أصغر وأكبر قيمة بمرور واحد. `Math.min(...values)` يُفكّك كل القيم كوسائط
+ * فينفجر المكدس على مجموعة فيها مئات الآلاف من الصفوف، فتسقط صفحة التقارير
+ * كاملة عند حفظ قصة أو فتح تقرير على بيانات كبيرة.
+ */
+const minMax = (values: number[]): { min: number; max: number } => {
+  let min = Infinity;
+  let max = -Infinity;
+  for (let i = 0; i < values.length; i += 1) {
+    const value = values[i];
+    if (value < min) min = value;
+    if (value > max) max = value;
+  }
+  return { min, max };
+};
+
 /** لقطة صغيرة وقابلة للتخزين من بيانات التقرير وقت التوليد. */
 export function buildStoryBaseline(dataset: Pick<Dataset, 'columns' | 'data'> | null | undefined): DataStoryBaseline | null {
   const rows = Array.isArray(dataset?.data) ? dataset!.data : [];
@@ -38,12 +54,13 @@ export function buildStoryBaseline(dataset: Pick<Dataset, 'columns' | 'data'> | 
         .map(row => parseNumeric(row?.[column.name]))
         .filter((value): value is number => value !== null);
       if (values.length === 0) return null;
+      const bounds = minMax(values);
       return {
         column: column.name,
         sum: sum(values),
         mean: sum(values) / values.length,
-        min: Math.min(...values),
-        max: Math.max(...values),
+        min: bounds.min,
+        max: bounds.max,
       };
     })
     .filter((entry): entry is NonNullable<typeof entry> => entry !== null);

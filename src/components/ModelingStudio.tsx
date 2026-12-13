@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect, useImperativeHandle } from 'react';
+import React, { useState, useMemo, useEffect, useRef, useImperativeHandle } from 'react';
 import LazyPlot from './common/LazyPlot';
 import * as ss from 'simple-statistics';
 import { kmeans } from 'ml-kmeans';
@@ -64,7 +64,8 @@ import { localizePhaseLabel } from '../utils/seasonalPhaseLabels';
 import { auditFeatures, describeFinding, FeatureFinding } from '../utils/modelGuard';
 import { buildProvenanceBundle, downloadBytes } from '../utils/provenanceBundle';
 import { LogisticResults } from './models/LogisticResults';
-import { buildLogisticOutcome, LogisticOutcome } from '../utils/logisticRegression';
+import { buildLogisticOutcome, LogisticOutcome, type BuildLogisticOptions, type LogisticBuildResult } from '../utils/logisticRegression';
+import type { LogisticWorkerRequest, LogisticWorkerResponse } from '../workers/logisticWorker';
 
 export interface DataPoint {
   index: number;
@@ -115,6 +116,22 @@ interface ModelingResult {
 }
 
 /** Human name for the detected cycle, given the series cadence. */
+/**
+ * أصغر وأكبر قيمة بمرور واحد. `Math.min(...values)` يُفكّك كل القيم كوسائط
+ * فينفجر المكدس على عمود فيه مئات الآلاف من الصفوف (RangeError: Maximum call
+ * stack size exceeded) وتنهار صفحة الاستوديو كاملة.
+ */
+const minMaxOf = (values: number[]): { min: number; max: number } => {
+  let min = Infinity;
+  let max = -Infinity;
+  for (let i = 0; i < values.length; i += 1) {
+    const value = values[i];
+    if (value < min) min = value;
+    if (value > max) max = value;
+  }
+  return { min, max };
+};
+
 const seasonalityKindText = (kind: SeasonalityKind | null, language: string): string | null => {
   if (!kind) return null;
   const ar: Record<SeasonalityKind, string> = {
@@ -516,6 +533,7 @@ export const ModelingStudio = React.forwardRef<any, any>((props, ref) => {
 
   const data = useMemo(() => prepareData(xAxisCols, yAxisCol), [rawJsonData, headers, xAxisCols, yAxisCol]);
 
+
   const dataWithClusters = useMemo(() => {
     return data.map((d, i) => ({
       ...d,
@@ -525,6 +543,23 @@ export const ModelingStudio = React.forwardRef<any, any>((props, ref) => {
 
   const [selectedType, setSelectedType] = useState<'linear' | 'polynomial' | 'ridge' | 'kmeans' | 'logistic'>('linear');
   const [dimension, setDimension] = useState<'2d' | '3d'>('2d');
+
+  // عدّاد الصفوف الصالحة للنماذج الرقمية يفشل في التصنيف اللوجستي لأن الهدف
+  // نصّي (صالح/غير صالح) فيُصفّر العدّاد رغم أن التدريب يرى كل الصفوف.
+  const logisticRowCount = useMemo(() => {
+    if (selectedType !== 'logistic' || !yAxisCol || rawJsonData.length === 0) return 0;
+    const yIndex = headers.indexOf(yAxisCol);
+    const xIndexes = xAxisCols.map(column => headers.indexOf(column));
+    if (yIndex === -1 || xIndexes.some(index => index === -1)) return 0;
+    let count = 0;
+    for (let i = 0; i < rawJsonData.length; i += 1) {
+      const row = rawJsonData[i];
+      const label = row?.[yIndex];
+      if (label === null || label === undefined || String(label).trim() === '') continue;
+      if (xIndexes.every(index => Number.isFinite(parseFloat(row[index])))) count += 1;
+    }
+    return count;
+  }, [selectedType, rawJsonData, headers, xAxisCols, yAxisCol]);
 
   useEffect(() => {
     if ((selectedType === 'polynomial' || selectedType === 'ridge') && degree === undefined) {
@@ -559,6 +594,28 @@ export const ModelingStudio = React.forwardRef<any, any>((props, ref) => {
   const [logisticLambda, setLogisticLambda] = useState<number>(0.01);
   const [logisticBalanced, setLogisticBalanced] = useState<boolean>(true);
   const [logisticRunId, setLogisticRunId] = useState<number>(0);
+  const [logisticRunning, setLogisticRunning] = useState<boolean>(false);
+
+  // ── التدريب في عامل خلفي: الواجهة تبقى حيّة على 250 ألف صف ──
+  const logisticWorkerRef = useRef<Worker | null>(null);
+  const logisticReqIdRef = useRef(0);
+  const logisticPendingRef = useRef(new Map<number, {
+    resolve: (result: LogisticBuildResult) => void;
+    reject: (error: Error) => void;
+  }>());
+  // إصدار البيانات: يتغيّر عند تحميل ملف آخر أو إضافة عمود مولَّد، فلا يُتدرّب
+  // على نسخة قديمة محفوظة في العامل.
+  const logisticDataRef = useRef<{ rows: any[]; headers: string[]; key: string } | null>(null);
+  const logisticDataSeqRef = useRef(0);
+  /** إصدارات بيانات أُرسلت صفوفها إلى العامل — لا نعيد نسخ 250 ألف صف بلا داعٍ. */
+  const logisticWorkerRowsSentRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => () => {
+    logisticWorkerRef.current?.terminate();
+    logisticWorkerRef.current = null;
+    logisticPendingRef.current.forEach(pending => pending.reject(new Error('worker-terminated')));
+    logisticPendingRef.current.clear();
+  }, []);
   const configFileInputRef = React.useRef<HTMLInputElement | null>(null);
 
   // Save Configuration (حفظ التكوين) to local JSON file
@@ -917,8 +974,7 @@ print(f"Example prediction: {prediction[0]:.6f}")
       if (stringValues.length > numericValues.length) {
         suggestions.push({ feature: h, type: 'One-Hot Encoding / Label Encoding', reason: 'يحتوي على نصوص أو فئات (Categorical Data).' });
       } else if (numericValues.length > 0) {
-        const min = Math.min(...numericValues);
-        const max = Math.max(...numericValues);
+        const { min, max } = minMaxOf(numericValues);
         if (max - min > 1000) {
           suggestions.push({ feature: h, type: 'Scaling (Min-Max / Standard)', reason: 'نطاق القيم كبير جداً (Variance/Range is high).' });
         } else if (min < 0 && max > 0) {
@@ -936,8 +992,7 @@ print(f"Example prediction: {prediction[0]:.6f}")
       if (idx === -1) return;
       const values = rawJsonData.map(row => parseFloat(row[idx])).filter(v => !isNaN(v));
       if (values.length > 0) {
-        const min = Math.min(...values);
-        const max = Math.max(...values);
+        const { min, max } = minMaxOf(values);
         const step = (max - min) / 100 || 1;
         const avg = values.reduce((a, b) => a + b, 0) / values.length;
         bounds[col] = { min, max, step, default: avg };
@@ -1894,9 +1949,76 @@ print(f"Example prediction: {prediction[0]:.6f}")
    * التدريب اللوجستي: لا يوجد أي وزن يدوي — الترميز والتطبيع وتقدير الأوزان
    * وضبط التنظيم وموازنة الفئات والعتبة كلها تلقائية فوق تحقق طبقي.
    */
-  const calculateLogistic = () => {
+  /**
+   * مفتاح إصدار البيانات: نفس المصفوفة والرؤوس تعني نفس النسخة، فأي تغيير
+   * (ملف جديد أو عمود مولَّد) يعطي مفتاحًا جديدًا فيُرسل الصفوف للعامل مرة أخرى.
+   */
+  const logisticCacheKey = (rows: any[], headerList: string[]): string => {
+    const current = logisticDataRef.current;
+    if (!current || current.rows !== rows || current.headers !== headerList) {
+      logisticDataSeqRef.current += 1;
+      logisticWorkerRowsSentRef.current.clear();
+      logisticDataRef.current = { rows, headers: headerList, key: `d${logisticDataSeqRef.current}` };
+    }
+    return logisticDataRef.current!.key;
+  };
+
+  /** يجيب عامل التدريب، وينشئه عند أول طلب. يعيد null إن لم يدعمه المتصفح. */
+  const ensureLogisticWorker = (): Worker | null => {
+    if (logisticWorkerRef.current) return logisticWorkerRef.current;
+    if (typeof Worker === 'undefined') return null;
+    try {
+      const worker = new Worker(new URL('../workers/logisticWorker.ts', import.meta.url), { type: 'module' });
+      worker.onmessage = (event: MessageEvent<LogisticWorkerResponse>) => {
+        const { id, result, error } = event.data || ({} as LogisticWorkerResponse);
+        const pending = logisticPendingRef.current.get(id);
+        if (!pending) return;
+        logisticPendingRef.current.delete(id);
+        if (error || !result) pending.reject(new Error(error || 'worker-empty-result'));
+        else pending.resolve(result);
+      };
+      worker.onerror = () => {
+        logisticPendingRef.current.forEach(pending => pending.reject(new Error('worker-failed')));
+        logisticPendingRef.current.clear();
+        worker.terminate();
+        if (logisticWorkerRef.current === worker) logisticWorkerRef.current = null;
+      };
+      logisticWorkerRef.current = worker;
+      return worker;
+    } catch {
+      return null;
+    }
+  };
+
+  /** يدرب في العامل، ويعود للمسار المتزامن فقط إن كان العامل غير متاح. */
+  const trainLogistic = (
+    records: Record<string, unknown>[],
+    options: Omit<BuildLogisticOptions, 'rows'>,
+  ): Promise<LogisticBuildResult> => {
+    const worker = ensureLogisticWorker();
+    if (!worker) return Promise.resolve(buildLogisticOutcome({ ...options, rows: records }));
+    const id = (logisticReqIdRef.current += 1);
+    const cacheKey = logisticCacheKey(rawJsonData, headers);
+    const shouldSendRows = !logisticWorkerRowsSentRef.current.has(cacheKey);
+    return new Promise<LogisticBuildResult>((resolve, reject) => {
+      logisticPendingRef.current.set(id, { resolve, reject });
+      const message: LogisticWorkerRequest = shouldSendRows
+        ? { id, cacheKey, rows: records, options }
+        : { id, cacheKey, options };
+      try {
+        worker.postMessage(message);
+        if (shouldSendRows) logisticWorkerRowsSentRef.current.add(cacheKey);
+      } catch (err: any) {
+        logisticPendingRef.current.delete(id);
+        reject(err instanceof Error ? err : new Error('worker-post-failed'));
+      }
+    });
+  };
+
+  const calculateLogistic = async () => {
     setStatusMessage(null);
     setLogisticOutcome(null);
+    setLogisticRunning(true);
 
     const records: Record<string, unknown>[] = rawJsonData.map((row) => {
       const record: Record<string, unknown> = {};
@@ -1910,10 +2032,9 @@ print(f"Example prediction: {prediction[0]:.6f}")
 
     // أي استثناء غير متوقع (بيانات غريبة، ذاكرة، فئة واحدة في طيّة) يجب أن يظهر
     // كرسالة مفهومة بدل أن يبدو الزر «لا يعمل» بلا أي أثر.
-    let built: ReturnType<typeof buildLogisticOutcome>;
+    let built: LogisticBuildResult;
     try {
-      built = buildLogisticOutcome({
-        rows: records,
+      built = await trainLogistic(records, {
         targetColumn: yAxisCol,
         featureColumns: xAxisCols,
         timeColumn,
@@ -1928,6 +2049,7 @@ print(f"Example prediction: {prediction[0]:.6f}")
         language: language === 'ar' ? 'ar' : 'en',
       });
     } catch (err: any) {
+      setLogisticRunning(false);
       const reason = language === 'ar'
         ? `تعذّر تدريب النموذج اللوجستي: ${err?.message || 'خطأ غير متوقع'}`
         : `Logistic training failed: ${err?.message || 'unexpected error'}`;
@@ -1937,6 +2059,7 @@ print(f"Example prediction: {prediction[0]:.6f}")
       return;
     }
 
+    setLogisticRunning(false);
     if (!built.ok) {
       const reason = language === 'ar' ? built.reasonAr : built.reasonEn;
       setStatusMessage(reason);
@@ -2688,23 +2811,34 @@ metrics: {
 
   // Dynamic plot builder
   const plotData = useMemo(() => {
+    // Plotly يرسم 'scatter' كعناصر SVG: عنصر لكل نقطة. على 250 ألف صف يجمّد
+    // الصفحة عشرات الثواني عند كل تغيير عمود. 'scattergl' (WebGL) أسرع، ومع
+    // عينة منتظمة لا تتغير شكل السحابة يبقى الرسم سريعًا ومقروءًا.
+    const MAX_PLOT_POINTS = 6000;
+    const sampleStride = data.length > MAX_PLOT_POINTS ? Math.ceil(data.length / MAX_PLOT_POINTS) : 1;
+    const plotData = sampleStride === 1 ? data : data.filter((_, index) => index % sampleStride === 0);
+    const clusteredPlot = dataWithClusters.length === data.length && sampleStride > 1
+      ? dataWithClusters.filter((_, index) => index % sampleStride === 0)
+      : dataWithClusters;
+    const markerTraceType = plotData.length > 2000 ? 'scattergl' : 'scatter';
+
     if (selectedType === 'kmeans') {
       return [{
-        x: dataWithClusters.map(d => d.x),
-        y: dataWithClusters.map(d => d.y),
-        z: dimension === '3d' ? dataWithClusters.map(d => d.z || 0) : undefined,
+        x: clusteredPlot.map(d => d.x),
+        y: clusteredPlot.map(d => d.y),
+        z: dimension === '3d' ? clusteredPlot.map(d => d.z || 0) : undefined,
         mode: 'markers',
-        type: dimension === '3d' ? 'scatter3d' : 'scatter',
-        marker: { color: dataWithClusters.map(d => d.cluster ?? 0), colorscale: 'Viridis', size: 8 },
+        type: dimension === '3d' ? 'scatter3d' : markerTraceType,
+        marker: { color: clusteredPlot.map(d => d.cluster ?? 0), colorscale: 'Viridis', size: 8 },
         name: 'Clusters'
       }];
     }
 
     const baseData = {
-      x: data.map(d => d.x),
-      y: data.map(d => d.y),
+      x: plotData.map(d => d.x),
+      y: plotData.map(d => d.y),
       mode: 'markers' as const,
-      type: 'scatter' as const,
+      type: markerTraceType as 'scatter' | 'scattergl',
       name: language === 'ar' ? 'نقاط البيانات الفعلية (Real Data)' : 'Real Data Points',
       marker: { size: 8, color: '#2563eb', opacity: 0.8 }
     };
@@ -2790,7 +2924,7 @@ metrics: {
           x: curveAX,
           y: curveAY,
           mode: xAxisCols.length === 1 ? 'lines' : 'markers+lines',
-          type: 'scatter',
+          type: xAxisCols.length === 1 ? 'scatter' : markerTraceType,
           name: `${modelA.name} (${language === 'ar' ? 'النموذج أ' : 'Model A'})`,
           line: { color: 'var(--cds-interactive-01)', width: 3.5 }
         });
@@ -2815,7 +2949,7 @@ metrics: {
           x: curveBX,
           y: curveBY,
           mode: xAxisCols.length === 1 ? 'lines' : 'markers+lines',
-          type: 'scatter',
+          type: xAxisCols.length === 1 ? 'scatter' : markerTraceType,
           name: `${modelB.name} (${language === 'ar' ? 'النموذج ب' : 'Model B'})`,
           line: { color: '#8a3ffc', width: 3.5 }
         });
@@ -2858,10 +2992,8 @@ metrics: {
       const zVals = data.map(d => d.features[1]); // second feature
       const yVals = data.map(d => d.y); // Target
       
-      const minX = Math.min(...xVals);
-      const maxX = Math.max(...xVals);
-      const minZ = Math.min(...zVals);
-      const maxZ = Math.max(...zVals);
+      const { min: minX, max: maxX } = minMaxOf(xVals);
+      const { min: minZ, max: maxZ } = minMaxOf(zVals);
 
       const gridSteps = 20;
       const gridX: number[] = [];
@@ -2939,17 +3071,27 @@ metrics: {
     }
 
     if (activeVizTab === 'actualVsPredicted' && result) {
-      const actuals = comparisonRows.map(r => r.actual);
-      const preds = comparisonRows.map(r => r.predicted);
-      const minVal = Math.min(...actuals, ...preds);
-      const maxVal = Math.max(...actuals, ...preds);
+      const MAX_COMPARE_POINTS = 6000;
+      const compareStride = comparisonRows.length > MAX_COMPARE_POINTS
+        ? Math.ceil(comparisonRows.length / MAX_COMPARE_POINTS)
+        : 1;
+      const compareSample = compareStride === 1
+        ? comparisonRows
+        : comparisonRows.filter((_, index) => index % compareStride === 0);
+      const actuals = compareSample.map(r => r.actual);
+      const preds = compareSample.map(r => r.predicted);
+      const actualBounds = minMaxOf(actuals);
+      const predBounds = minMaxOf(preds);
+      const minVal = Math.min(actualBounds.min, predBounds.min);
+      const maxVal = Math.max(actualBounds.max, predBounds.max);
+      const scatterType = compareSample.length > 2000 ? 'scattergl' : 'scatter';
 
       return [
         {
           x: actuals,
           y: preds,
           mode: 'markers',
-          type: 'scatter',
+          type: scatterType,
           name: 'Data Points (Actual vs Pred)',
           marker: {
             size: 8,
@@ -2957,7 +3099,7 @@ metrics: {
             opacity: 0.8,
             line: { color: '#1d4ed8', width: 1 }
           },
-          text: comparisonRows.map(r => `Actual: ${r.actual.toFixed(2)}, Pred: ${r.predicted.toFixed(2)}, Residual: ${r.residual.toFixed(2)}`),
+          text: compareSample.map(r => `Actual: ${r.actual.toFixed(2)}, Pred: ${r.predicted.toFixed(2)}, Residual: ${r.residual.toFixed(2)}`),
           hoverinfo: 'text'
         },
         {
@@ -2972,23 +3114,30 @@ metrics: {
     }
 
     if (activeVizTab === 'residuals' && result) {
+      const MAX_RESIDUAL_POINTS = 6000;
+      const residualStride = comparisonRows.length > MAX_RESIDUAL_POINTS
+        ? Math.ceil(comparisonRows.length / MAX_RESIDUAL_POINTS)
+        : 1;
+      const residualSample = residualStride === 1
+        ? comparisonRows
+        : comparisonRows.filter((_, index) => index % residualStride === 0);
       return [
         {
-          x: comparisonRows.map(r => r.actual),
-          y: comparisonRows.map(r => r.residual),
+          x: residualSample.map(r => r.actual),
+          y: residualSample.map(r => r.residual),
           mode: 'markers',
-          type: 'scatter',
+          type: residualSample.length > 2000 ? 'scattergl' : 'scatter',
           name: 'Residuals (Actual - Pred)',
           marker: {
             size: 8,
-            color: comparisonRows.map(r => r.residual >= 0 ? '#3b82f6' : '#ef4444'),
+            color: residualSample.map(r => r.residual >= 0 ? '#3b82f6' : '#ef4444'),
             opacity: 0.85
           },
-          text: comparisonRows.map(r => `Actual: ${r.actual.toFixed(2)}, Error: ${r.residual.toFixed(2)}`),
+          text: residualSample.map(r => `Actual: ${r.actual.toFixed(2)}, Error: ${r.residual.toFixed(2)}`),
           hoverinfo: 'text'
         },
         {
-          x: [Math.min(...comparisonRows.map(r => r.actual)), Math.max(...comparisonRows.map(r => r.actual))],
+          x: (() => { const bounds = minMaxOf(comparisonRows.map(r => r.actual)); return [bounds.min, bounds.max]; })(),
           y: [0, 0],
           mode: 'lines',
           type: 'scatter',
@@ -3448,7 +3597,7 @@ metrics: {
               <div className="flex items-center gap-1.5 text-emerald-600 dark:text-emerald-400 text-[11px] font-bold mt-2">
                 <CheckCircle2 className="w-4 h-4" /> 
                 <span>
-                  {data.length} {language === 'ar' ? 'عينة صالحة •' : 'valid rows •'} {xAxisCols.length > 1 ? (language === 'ar' ? 'متعدد المتغيرات (Multivariate)' : 'Multivariate Model') : (language === 'ar' ? 'أحادي المتغير (Univariate)' : 'Univariate Model')}
+                  {(selectedType === 'logistic' ? logisticRowCount : data.length).toLocaleString('en-US')} {language === 'ar' ? 'عينة صالحة •' : 'valid rows •'} {xAxisCols.length > 1 ? (language === 'ar' ? 'متعدد المتغيرات (Multivariate)' : 'Multivariate Model') : (language === 'ar' ? 'أحادي المتغير (Univariate)' : 'Univariate Model')}
                 </span>
               </div>
             </div>
@@ -4061,12 +4210,17 @@ language === 'ar'
               {/* Step 3: Action Toolbar - Solid Row with Unified Height Buttons */}
               <div className="p-4 bg-[var(--cds-layer-02)] flex flex-wrap gap-3 items-center justify-between border-t border-[var(--cds-border-subtle)]">
                 <div className="flex flex-wrap items-center gap-2.5">
-                  <button 
-                    onClick={calculateModel} 
-                    className="flex items-center gap-2 bg-blue-600 hover:bg-blue-700 active:scale-95 transition-all text-white h-10 px-5 rounded-lg text-xs font-bold shadow-md shadow-blue-500/10 cursor-pointer"
+                  <button
+                    onClick={calculateModel}
+                    disabled={logisticRunning}
+                    className="flex items-center gap-2 bg-blue-600 hover:bg-blue-700 active:scale-95 transition-all text-white h-10 px-5 rounded-lg text-xs font-bold shadow-md shadow-blue-500/10 cursor-pointer disabled:opacity-60 disabled:cursor-wait"
                   >
-                    <Zap className="w-4 h-4" />
-                    <span>{language === 'ar' ? 'تدريب وحساب النموذج' : 'Compute Model'}</span>
+                    <Zap className={`w-4 h-4 ${logisticRunning ? 'animate-pulse' : ''}`} />
+                    <span>
+                      {logisticRunning
+                        ? (language === 'ar' ? 'جارٍ التدريب في الخلفية…' : 'Training in background…')
+                        : (language === 'ar' ? 'تدريب وحساب النموذج' : 'Compute Model')}
+                    </span>
                   </button>
 
                   {selectedType !== 'kmeans' && selectedType !== 'logistic' && (

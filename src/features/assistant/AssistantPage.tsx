@@ -1,6 +1,7 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { parseAssistantActions } from '../../utils/assistantActions';
 import { buildDashboardFromAgent, buildStoryFromAgentReport, selectAgentActions } from '../../utils/assistantDashboard';
+import { buildStoryBaseline, withStoryBaseline } from '../../utils/reportLiveDiff';
 import { applyReportEdit } from '../../utils/assistantReportEdit';
 import { useApp } from '../../context/AppContext';
 import { checkAiAccess, aiAccessBlockMessage, fetchServerAiProviders, aiAuthHeaders } from '../../utils/aiAccessGuard';
@@ -209,7 +210,9 @@ export const AssistantPage: React.FC = () => {
           } else {
             const newStory: DataStory | null = buildStoryFromAgentReport(selection.report, targetDataset, lang);
             if (newStory) {
-              saveDataStory(newStory);
+              // شبكة أمان: لو لم يُرفق الخادم أساسًا (ردّ قديم أو مسار بلا لقطة)،
+              // نلتقطه من الصفوف المحمّلة كي يعمل قسم «ما تغيّر» بدل رسالة الغياب.
+              saveDataStory(withStoryBaseline(newStory, buildStoryBaseline(targetDataset)));
             } else {
               toast.warning(
                 language === 'ar' ? 'تقرير غير مكتمل' : 'Incomplete Report',

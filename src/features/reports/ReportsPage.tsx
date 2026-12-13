@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { useApp } from '../../context/AppContext';
 import ActiveAiBadge from '../../components/ai/ActiveAiBadge';
 import { DataStory, DataStoryChapter, WidgetConfig } from '../../types';
@@ -157,6 +157,7 @@ export const ReportsPage: React.FC = () => {
   const [manualTitle, setManualTitle] = useState('');
   const [manualSubtitle, setManualSubtitle] = useState('');
   const [manualSummary, setManualSummary] = useState('');
+  const [importingChart, setImportingChart] = useState<string | null>(null);
   const [manualChapters, setManualChapters] = useState<DataStoryChapter[]>([
     { id: `ch-${Date.now()}`, chapterNumber: 1, title: '', titleAr: '', narrative: '', narrativeAr: '', chartType: 'bar', chartData: [], insights: [], insightsAr: [], takeaway: '', takeawayAr: '' },
   ]);
@@ -624,7 +625,9 @@ ${(activeStory.recommendations || []).map((rec, i) => `${i + 1}. ${rec}`).join('
 
   const refreshLiveData = async () => {
     if (!activeDataset) return;
-    const fresh = await loadDatasetRows(activeDataset.id);
+    // force: الصفوف غالبًا محمّلة مسبقًا، وبدون الإجبار يعيد المخزن نفس النسخة
+    // القديمة فلا يظهر أي فرق بعد تحديث البيانات على الخادم.
+    const fresh = await loadDatasetRows(activeDataset.id, true);
     if (!fresh) {
       toast({
         title: isAr ? 'تعذر تحديث البيانات' : 'Refresh Failed',
@@ -639,10 +642,15 @@ ${(activeStory.recommendations || []).map((rec, i) => `${i + 1}. ${rec}`).join('
     setManualChapters(prev => prev.map((c, i) => (i === idx ? { ...c, ...patch, id: c.id || `ch-${idx}-${Date.now()}` } : c)));
   };
 
+  // معرّف متزايد: Date.now() كان يعطي نفس المعرّف عند إضافة فصلين في نفس
+  // الملّي ثانية، فيتكرر key الفصل ويتشوّش React على الفصل الخطأ.
+  const manualChapterSeq = useRef(0);
   const addManualChapter = () => {
+    manualChapterSeq.current += 1;
+    const id = `ch-${Date.now()}-${manualChapterSeq.current}`;
     setManualChapters(prev => [
       ...prev,
-      { id: `ch-${Date.now()}`, chapterNumber: prev.length + 1, title: '', titleAr: '', narrative: '', narrativeAr: '', chartType: 'bar', chartData: [], insights: [], insightsAr: [], takeaway: '', takeawayAr: '' },
+      { id, chapterNumber: prev.length + 1, title: '', titleAr: '', narrative: '', narrativeAr: '', chartType: 'bar', chartData: [], insights: [], insightsAr: [], takeaway: '', takeawayAr: '' },
     ]);
   };
 
@@ -694,19 +702,35 @@ ${(activeStory.recommendations || []).map((rec, i) => `${i + 1}. ${rec}`).join('
    * استيراد رسم من لوحة التحكم: العنصر يحمل مواصفة لا بيانات، فتُعاد حساب سلسلته
    * من صفوف المجموعة الحالية بنفس التجميع والفلاتر — لا نسخ أرقام محفوظة.
    */
-  const importChartFromWidget = (idx: number, encoded: string) => {
+  const importChartFromWidget = async (idx: number, encoded: string) => {
     const [dashboardId, widgetId] = encoded.split('||');
     const dashboard = (dashboards || []).find(d => d.id === dashboardId);
     const widget = dashboard?.widgets?.find(w => w.id === widgetId);
     if (!dashboard || !widget) return;
-    const rows = Array.isArray(activeDataset?.data) ? activeDataset!.data : [];
+
+    // الصفوف تُجلب عند الطلب: صفحة التقارير تحمّل ملخصات المجموعات فقط،
+    // فكان الاستيراد يفشل دائمًا برسالة «لا توجد صفوف» رغم وجود رسوم جاهزة.
+    let rows = Array.isArray(activeDataset?.data) ? activeDataset!.data : [];
+    if (rows.length === 0 && activeDataset?.id) {
+      setImportingChart(`${dashboardId}||${widgetId}`);
+      const loaded = await loadDatasetRows(activeDataset.id);
+      rows = Array.isArray(loaded?.data) ? loaded!.data : [];
+      setImportingChart(null);
+    }
     const imported = buildChapterChartFromWidget(widget, dashboard, rows, isAr ? 'ar' : 'en');
     if (!imported) {
+      const xKey = widget.xAxis || widget.categoryField || '';
+      const yKey = widget.yAxis || '';
+      const columns = Object.keys(rows[0] || {});
+      const missingKey = [xKey, yKey].find(key => key !== '' && !columns.includes(key)) || '';
+      const columnMissing = rows.length > 0 && missingKey !== '';
       toast({
         title: isAr ? 'تعذّر استيراد الرسم' : 'Chart Not Imported',
-        description: isAr
-          ? 'لا توجد صفوف محمّلة للمجموعة أو أن أعمدة العنصر غير موجودة فيها. افتح المجموعة من صفحة مجموعات البيانات ثم أعد المحاولة.'
-          : 'No rows are loaded for this dataset, or the widget columns are missing from it. Open the dataset once, then retry.',
+        description: columnMissing
+          ? (isAr ? `العمود «${missingKey}» غير موجود في المجموعة النشطة — عدّل عنصر اللوحة أو اختر مجموعة أخرى.` : `Column “${missingKey}” is not in the active dataset — edit the widget or switch dataset.`)
+          : (isAr
+            ? 'لا توجد صفوف للمجموعة أو أن قيم العنصر غير رقمية. افتح المجموعة من صفحة مجموعات البيانات ثم أعد المحاولة.'
+            : 'The dataset has no rows, or the widget values are not numeric. Open the dataset once, then retry.'),
         variant: 'warning',
       });
       return;
@@ -739,11 +763,16 @@ ${(activeStory.recommendations || []).map((rec, i) => `${i + 1}. ${rec}`).join('
       });
       return;
     }
-    const validChapters = manualChapters.filter(c => (c.title || c.titleAr || '').trim() !== '');
+    // فصل فيه رسم مستورد بلا عنوان لم يكن يُحفظ ويُفقد رسمه؛ نعطيه عنوانًا
+    // من اسم عنصر اللوحة بدل إسقاطه.
+    const chapterTitle = (c: DataStoryChapter) =>
+      (c.title || c.titleAr || '').trim()
+      || (c.chartConfig?.titleAr || c.chartConfig?.title || '').trim();
+    const validChapters = manualChapters.filter(c => chapterTitle(c) !== '');
     if (validChapters.length === 0) {
       toast({
         title: isAr ? 'لا توجد فصول' : 'No Chapters',
-        description: isAr ? 'أضف عنوانًا لفصل واحد على الأقل.' : 'Add at least one named chapter.',
+        description: isAr ? 'أضف عنوانًا لفصل واحد على الأقل، أو استورد رسمًا من لوحة تحكم.' : 'Add at least one named chapter, or import a dashboard chart.',
         variant: 'warning',
       });
       return;
@@ -764,6 +793,8 @@ ${(activeStory.recommendations || []).map((rec, i) => `${i + 1}. ${rec}`).join('
       chapters: validChapters.map((c, i) => ({
         ...c,
         id: c.id || `ch-${i}-${Date.now()}`,
+        title: (c.title || '').trim() || chapterTitle(c),
+        titleAr: (c.titleAr || '').trim() || chapterTitle(c),
         chapterNumber: i + 1,
         narrative: c.narrative || '',
         narrativeAr: c.narrativeAr || c.narrative || '',
@@ -1292,42 +1323,84 @@ ${(activeStory.recommendations || []).map((rec, i) => `${i + 1}. ${rec}`).join('
                       className="w-full bg-[var(--cds-layer-02)] border border-[var(--cds-border-subtle)] text-[var(--cds-text-01)] text-xs px-2 py-1.5 focus:border-[var(--cds-interactive-01)] focus:outline-none"
                     />
 
-                    {/* Import a chart that already exists on a dashboard */}
-                    <div className="space-y-1">
-                      {importableCharts.length === 0 && (
+                    {/* استيراد رسم موجود في لوحة التحكم — يُعاد حسابه من الصفوف */}
+                    <div className="space-y-1.5 border border-[var(--cds-border-subtle)] bg-[var(--cds-layer-02)] p-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="flex items-center gap-1.5 text-[10px] font-mono font-bold uppercase tracking-wider text-[var(--cds-text-02)]">
+                          <BarChart3 className="w-3.5 h-3.5 text-[#33b1ff]" />
+                          {isAr ? 'رسم بياني من لوحة التحكم' : 'Chart from a dashboard'}
+                          {importableCharts.length > 0 && (
+                            <span className="px-1.5 py-0.5 border border-[#33b1ff]/40 text-[#33b1ff]">
+                              {importableCharts.reduce((total, group) => total + group.widgets.length, 0)}
+                            </span>
+                          )}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => navigateTo('dashboards')}
+                          className="text-[10px] font-mono text-[#33b1ff] hover:underline flex items-center gap-1"
+                        >
+                          <ExternalLink className="w-3 h-3" />
+                          {isAr ? 'لوحات التحكم' : 'Dashboards'}
+                        </button>
+                      </div>
+
+                      {importableCharts.length === 0 ? (
                         <p className="text-[10px] font-mono text-[var(--cds-text-03)] leading-relaxed">
                           {isAr
-                            ? 'لا يوجد رسم بعد في لوحات التحكم على هذه المجموعة — أضف عنصر رسم في لوحة تفاعلية ليظهر هنا للاستيراد.'
-                            : 'No dashboard chart uses this dataset yet — add a chart widget to a dashboard and it will appear here.'}
+                            ? 'لا يوجد رسم بعد في لوحات التحكم على هذه المجموعة — أضف عنصر رسم (أعمدة/خطوط/مناطق/دائري) إلى لوحة تفاعلية على نفس المجموعة ليظهر هنا.'
+                            : 'No dashboard chart uses this dataset yet — add a bar/line/area/pie widget to a dashboard on this dataset and it will appear here.'}
                         </p>
-                      )}
-                      {importableCharts.length > 0 && (
+                      ) : (
                         <>
-                        <select
-                          value=""
-                          onChange={e => { if (e.target.value) importChartFromWidget(idx, e.target.value); }}
-                          className="w-full bg-[var(--cds-layer-02)] border border-[var(--cds-border-subtle)] text-[var(--cds-text-01)] text-xs px-2 py-1.5 font-mono focus:border-[var(--cds-interactive-01)] focus:outline-none"
-                        >
-                          <option value="">
-                            {isAr ? 'استيراد رسم من لوحة تحكم…' : 'Import a chart from a dashboard…'}
-                          </option>
-                          {importableCharts.map(group => (
-                            <optgroup key={group.id} label={group.name}>
-                              {group.widgets.map(w => (
-                                <option key={w.id} value={`${group.id}||${w.id}`}>
-                                  {w.titleAr || w.title} — {w.type}
-                                </option>
-                              ))}
-                            </optgroup>
-                          ))}
-                        </select>
-                        {ch.chartConfig && (
-                          <p className="text-[10px] font-mono text-[#33b1ff]">
-                            {isAr
-                              ? `مستورد من اللوحة: ${ch.chartConfig.titleAr || ch.chartConfig.title}`
-                              : `Imported from dashboard: ${ch.chartConfig.title}`}
-                          </p>
-                        )}
+                          <select
+                            value=""
+                            disabled={importingChart !== null}
+                            onChange={e => { if (e.target.value) void importChartFromWidget(idx, e.target.value); }}
+                            className="w-full bg-[var(--cds-layer-01)] border border-[var(--cds-border-subtle)] text-[var(--cds-text-01)] text-xs px-2 py-1.5 font-mono focus:border-[var(--cds-interactive-01)] focus:outline-none disabled:opacity-50"
+                          >
+                            <option value="">
+                              {importingChart !== null
+                                ? (isAr ? 'جارٍ حساب الرسم من صفوف المجموعة…' : 'Computing the chart from dataset rows…')
+                                : (isAr ? 'اختر عنصر رسم للاستيراد…' : 'Pick a dashboard chart to import…')}
+                            </option>
+                            {importableCharts.map(group => (
+                              <optgroup key={group.id} label={group.name}>
+                                {group.widgets.map(w => (
+                                  <option key={w.id} value={`${group.id}||${w.id}`}>
+                                    {w.titleAr || w.title} — {w.type}
+                                  </option>
+                                ))}
+                              </optgroup>
+                            ))}
+                          </select>
+                          {ch.chartConfig ? (
+                            <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] font-mono text-[#33b1ff]">
+                              <span>
+                                {isAr
+                                  ? `مستورد: ${ch.chartConfig.titleAr || ch.chartConfig.title} (${(ch.chartData || []).length} فئة)`
+                                  : `Imported: ${ch.chartConfig.title} (${(ch.chartData || []).length} categories)`}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => updateManualChapter(idx, {
+                                  chartConfig: undefined,
+                                  chartExplanation: undefined,
+                                  chartExplanationAr: undefined,
+                                  chartData: [],
+                                })}
+                                className="text-[var(--cds-text-03)] hover:text-[#ff8389]"
+                              >
+                                {isAr ? 'إزالة الرسم' : 'Remove chart'}
+                              </button>
+                            </div>
+                          ) : (
+                            <p className="text-[10px] font-mono text-[var(--cds-text-03)]">
+                              {isAr
+                                ? 'يُعاد حساب الرسم من صفوف المجموعة الحالية بنفس التجميع والفلاتر، فلا تتجمّد أرقام قديمة.'
+                                : 'The chart is recomputed from current dataset rows with the same aggregation and filters.'}
+                            </p>
+                          )}
                         </>
                       )}
                     </div>

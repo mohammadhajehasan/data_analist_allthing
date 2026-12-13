@@ -116,6 +116,8 @@ export interface LogisticTuningResult {
   folds: number;
   /** عدد الصفوف التي دخلت التحقق */
   n: number;
+  /** عدد الصفوف المستخدمة فعليًا في التحقق بعد أخذ عينة عند البيانات الكبيرة */
+  cvRows?: number;
   reasonAr: string;
   reasonEn: string;
 }
@@ -467,6 +469,8 @@ export function evaluateClassification(
   actual: number[],
   probabilities: number[],
   threshold: number,
+  /** ROC مكلف (فرز n سجل)؛ يُتخطى في المسارات التي لا تعرضه مثل بحث العتبة والتحقق التبادلي. */
+  includeRoc: boolean = true,
 ): { metrics: ClassificationMetrics; confusion: ConfusionMatrix; roc: RocPoint[] } {
   const confusion = confusionAt(actual, probabilities, threshold);
   const n = actual.length;
@@ -487,7 +491,7 @@ export function evaluateClassification(
     brier += diff * diff;
   }
 
-  const roc = rocCurve(actual, probabilities);
+  const roc = includeRoc ? rocCurve(actual, probabilities) : { points: [] as RocPoint[], auc: 0 };
 
   return {
     confusion,
@@ -516,21 +520,41 @@ export function bestThreshold(
 ): LogisticThreshold {
   const candidates = candidateThresholds ?? Array.from({ length: 99 }, (_, i) => (i + 1) / 100);
   let best: LogisticThreshold = { threshold: 0.5, f1: -1, accuracy: 0, precision: 0, recall: 0 };
-  candidates.forEach((threshold) => {
-    const { metrics } = evaluateClassification(actual, probabilities, threshold);
-    const better =
-      metrics.f1 > best.f1 + 1e-12 ||
-      (Math.abs(metrics.f1 - best.f1) <= 1e-12 &&
-        Math.abs(threshold - 0.5) < Math.abs(best.threshold - 0.5));
-    if (better) {
-      best = {
-        threshold,
-        f1: metrics.f1,
-        accuracy: metrics.accuracy,
-        precision: metrics.precision,
-        recall: metrics.recall,
-      };
+  if (actual.length !== probabilities.length || actual.length === 0) {
+    return { ...best, f1: 0 };
+  }
+
+  // كان كل عتبة تُقيَّم بمرور كامل على الصفوف (وبفرز ROC داخله)، أي 99 فرزًا
+  // لمجموعة كبيرة. الآن نرتب الاحتمالات مرة واحدة ونمرّ عليها تصاعديًا.
+  const sorted = actual
+    .map((label, index) => ({ label, probability: probabilities[index] }))
+    .sort((a, b) => a.probability - b.probability);
+  const n = sorted.length;
+  const positives = sorted.reduce((count, item) => count + (item.label === 1 ? 1 : 0), 0);
+  const negatives = n - positives;
+
+  // العتبات تصاعدية: مع رفع العتبة تنتقل الصفوف من الموجب إلى السالب تدريجيًا.
+  const orderedCandidates = [...candidates].sort((a, b) => a - b);
+  let index = 0;
+  let tp = positives; // عند عتبة أدنى من كل الاحتمالات: كل الصفوف موجبة
+  let fp = negatives;
+  orderedCandidates.forEach((threshold) => {
+    while (index < n && sorted[index].probability < threshold) {
+      if (sorted[index].label === 1) tp -= 1;
+      else fp -= 1;
+      index += 1;
     }
+    const tn = negatives - fp;
+    const fn = positives - tp;
+    const accuracy = n > 0 ? (tp + tn) / n : 0;
+    const precision = tp + fp > 0 ? tp / (tp + fp) : 0;
+    const recall = tp + fn > 0 ? tp / (tp + fn) : 0;
+    const f1 = precision + recall > 0 ? (2 * precision * recall) / (precision + recall) : 0;
+    const better =
+      f1 > best.f1 + 1e-12 ||
+      (Math.abs(f1 - best.f1) <= 1e-12 &&
+        Math.abs(threshold - 0.5) < Math.abs(best.threshold - 0.5));
+    if (better) best = { threshold, f1, accuracy, precision, recall };
   });
   if (best.f1 < 0) best.f1 = 0;
   return best;
@@ -586,8 +610,10 @@ export function stratifiedSplit(
       indices[j] = temp;
     }
     const trainCount = Math.max(1, Math.min(indices.length - 1, Math.round(indices.length * trainRatio)));
-    trainIndices.push(...indices.slice(0, trainCount));
-    testIndices.push(...indices.slice(trainCount));
+    // `push(...arr)` يفكّك المصفوفة كوسائط، فينفجر المكدس حين تتجاوز الفئة
+    // نحو مئة ألف صف (مجموعة 250 ألفًا). الحلقة آمنة على أي حجم.
+    for (let k = 0; k < trainCount; k += 1) trainIndices.push(indices[k]);
+    for (let k = trainCount; k < indices.length; k += 1) testIndices.push(indices[k]);
   });
 
   return {
@@ -607,10 +633,13 @@ const LAMBDA_GRID = [0.0001, 0.001, 0.01, 0.1, 1, 10];
  * يبحث تلقائيًا عن أفضل (تنظيم L2، موازنة فئات، عتبة) عبر تحقق تبادلي طبقي.
  * معيار الاختيار: أقل Log-Loss (جودة الاحتمالات)، ثم أعلى AUC عند التعادل.
  */
+/** سقف صفوف التحقق التبادلي: 12 إعداد × 5 طيّات على مئات الآلاف تُجمّد الصفحة. */
+export const MAX_CV_ROWS = 50000;
+
 export function tuneLogistic(
   X: number[][],
   y: number[],
-  options: { folds?: number; seed?: number; lambdas?: number[] } = {},
+  options: { folds?: number; seed?: number; lambdas?: number[]; maxRows?: number } = {},
 ): LogisticTuningResult {
   const n = y.length;
   const positives = y.filter((value) => value === 1).length;
@@ -619,35 +648,58 @@ export function tuneLogistic(
     throw new Error('يحتاج الضبط التلقائي إلى فئتين في كل منهما صفّان على الأقل.');
   }
 
+  // عينة منتظمة تغطي الملف كله: نفس الترتيب الحتمي، ونتيجة قريبة من الكامل
+  // لكن بجزء من الزمن على المجموعات الكبيرة.
+  const cvLimit = Math.max(30, Math.min(MAX_CV_ROWS, options.maxRows ?? MAX_CV_ROWS));
+  const stride = n > cvLimit ? n / cvLimit : 1;
+  const cvX: number[][] = [];
+  const cvY: number[] = [];
+  for (let i = 0; i < n; i += stride) {
+    const index = Math.floor(i);
+    cvX.push(X[index]);
+    cvY.push(y[index]);
+  }
+  const cvPositives = cvY.filter((value) => value === 1).length;
+  const cvNegatives = cvY.length - cvPositives;
+  if (cvPositives < 2 || cvNegatives < 2) {
+    // العينة ضيّقة جدًا (فئة نادرة): نكمل على كامل الصفوف.
+    cvX.length = 0;
+    cvY.length = 0;
+    for (let i = 0; i < n; i += 1) { cvX.push(X[i]); cvY.push(y[i]); }
+  }
+  const nCv = cvY.length;
+  const cvPos = cvY.filter((value) => value === 1).length;
+  const cvNeg = nCv - cvPos;
+
   const requestedFolds = options.folds ?? 5;
-  const folds = Math.max(2, Math.min(requestedFolds, positives, negatives));
-  const foldAssignments = stratifiedFolds(y, folds, options.seed ?? 42);
+  const folds = Math.max(2, Math.min(requestedFolds, cvPos, cvNeg));
+  const foldAssignments = stratifiedFolds(cvY, folds, options.seed ?? 42);
   const lambdas = options.lambdas ?? LAMBDA_GRID;
   const candidates: LogisticCandidate[] = [];
 
   lambdas.forEach((lambda) => {
     [false, true].forEach((balanced) => {
-      const oof = new Array<number>(n).fill(Number.NaN);
+      const oof = new Array<number>(nCv).fill(Number.NaN);
       let failed = false;
 
       for (let fold = 0; fold < folds && !failed; fold += 1) {
         const validation = foldAssignments[fold];
         const validationSet = new Set(validation);
         const trainIndex: number[] = [];
-        for (let i = 0; i < n; i += 1) if (!validationSet.has(i)) trainIndex.push(i);
-        const trainLabels = trainIndex.map((index) => y[index]);
+        for (let i = 0; i < nCv; i += 1) if (!validationSet.has(i)) trainIndex.push(i);
+        const trainLabels = trainIndex.map((index) => cvY[index]);
         if (!trainLabels.includes(0) || !trainLabels.includes(1)) {
           failed = true;
           break;
         }
         try {
           const model = fitLogistic(
-            trainIndex.map((index) => X[index]),
+            trainIndex.map((index) => cvX[index]),
             trainLabels,
             { lambda, balanced },
           );
           validation.forEach((index) => {
-            oof[index] = logisticProbability(X[index], model);
+            oof[index] = logisticProbability(cvX[index], model);
           });
         } catch {
           failed = true;
@@ -656,9 +708,9 @@ export function tuneLogistic(
 
       if (failed || oof.some((value) => !Number.isFinite(value))) return;
 
-      const evaluation = evaluateClassification(y, oof, 0.5);
-      const threshold = bestThreshold(y, oof);
-      const atThreshold = evaluateClassification(y, oof, threshold.threshold).metrics;
+      const evaluation = evaluateClassification(cvY, oof, 0.5);
+      const threshold = bestThreshold(cvY, oof);
+      const atThreshold = evaluateClassification(cvY, oof, threshold.threshold, false).metrics;
       candidates.push({
         lambda,
         balanced,
@@ -680,16 +732,18 @@ export function tuneLogistic(
     return b.auc - a.auc;
   })[0];
 
+  const sampleNoteAr = nCv < n ? ` على عينة ${nCv.toLocaleString('en-US')} صف من ${n.toLocaleString('en-US')}` : '';
+  const sampleNoteEn = nCv < n ? ` on a ${nCv.toLocaleString('en-US')}-row sample of ${n.toLocaleString('en-US')}` : '';
   const reasonAr =
-    `أقل Log-Loss (${best.logLoss.toFixed(4)}) عبر ${folds} طيّات، ` +
+    `أقل Log-Loss (${best.logLoss.toFixed(4)}) عبر ${folds} طيّات${sampleNoteAr}، ` +
     `مع AUC ${best.auc.toFixed(3)} وعتبة ${best.threshold.toFixed(2)}` +
     (best.balanced ? ' وموازنة الفئات.' : ' دون موازنة الفئات.');
   const reasonEn =
-    `Lowest CV log-loss (${best.logLoss.toFixed(4)}) across ${folds} folds, ` +
+    `Lowest CV log-loss (${best.logLoss.toFixed(4)}) across ${folds} folds${sampleNoteEn}, ` +
     `AUC ${best.auc.toFixed(3)}, threshold ${best.threshold.toFixed(2)}` +
     (best.balanced ? ' with class balancing.' : ' without class balancing.');
 
-  return { candidates, best, folds, n, reasonAr, reasonEn };
+  return { candidates, best, folds, n, cvRows: nCv, reasonAr, reasonEn };
 }
 
 /** تفكيك القيم الخام إلى فئتين مع إبقاء فهارس الصفوف الصالحة. */

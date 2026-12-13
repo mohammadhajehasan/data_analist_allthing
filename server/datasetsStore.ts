@@ -38,9 +38,12 @@ export interface DatasetsStore {
   close(): void;
 }
 
+// 10 م.ب كانت تسع نحو 60 ألف صف فقط من بيانات عادية. أي ملف أكبر كان يُرفض
+// بـ413 ويبقى في المتصفح وحده. السقف الافتراضي الآن 64 م.ب (نحو 250 ألف صف)
+// ويمكن تعديله بـDATASET_SERVER_LIMIT_MB.
 export function getDatasetSizeLimitBytes(): number {
   const mb = parseInt(process.env.DATASET_SERVER_LIMIT_MB || '', 10);
-  return (Number.isFinite(mb) && mb > 0 ? mb : 10) * 1024 * 1024;
+  return (Number.isFinite(mb) && mb > 0 ? mb : 64) * 1024 * 1024;
 }
 
 const UPSERT_DATASET = `INSERT INTO datasets (id, user_id, name, row_count, size_bytes, updated_at, payload)
