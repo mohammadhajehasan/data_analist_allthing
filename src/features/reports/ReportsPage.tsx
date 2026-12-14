@@ -476,7 +476,25 @@ export const ReportsPage: React.FC = () => {
     }
   };
 
+  /**
+   * حاجز النشر: إن وُجد رقم واحد بلا أصل في الحسابات، لا يخرج التقرير كملف
+   * نهائي بلا قرار صريح من المستخدم. التحذير وحده كان يُتجاهل.
+   * يعيد true عندما يجب إيقاف العملية.
+   */
+  const blockedByGrounding = (): boolean => {
+    if (!grounding || grounding.unsupported.length === 0) return false;
+    const sample = grounding.unsupported
+      .slice(0, 5)
+      .map(flag => `${flag.raw}${flag.percent ? '%' : ''} (${flag.chapter})`)
+      .join('، ');
+    const message = isAr
+      ? `هذا التقرير يحتوي ${grounding.unsupported.length} رقمًا بلا أصل في حسابات المجموعة:\n${sample}\n\nراجعها أولًا، أو أكّد لتصدير نسخة للمراجعة فقط (غير معتمدة للنشر).`
+      : `This report has ${grounding.unsupported.length} number(s) with no computed origin in the dataset:\n${sample}\n\nReview them first, or confirm to export a review copy only (not approved for publishing).`;
+    return !window.confirm(message);
+  };
+
   const handlePrint = () => {
+    if (blockedByGrounding()) return;
     // Slide and Markdown views render only part of the story, so printing from
     // them would silently drop chapters. Switch to the full narrative first.
     if (viewMode !== 'scrolly') {
@@ -489,6 +507,7 @@ export const ReportsPage: React.FC = () => {
 
   const handleExportHtml = () => {
     if (!activeStory) return;
+    if (blockedByGrounding()) return;
     downloadReportFile(
       `${reportFileBase(activeStory)}.html`,
       buildReportHtml(activeStory, isAr ? 'ar' : 'en', { grounding }),
@@ -503,6 +522,7 @@ export const ReportsPage: React.FC = () => {
 
   const handleExportWord = () => {
     if (!activeStory) return;
+    if (blockedByGrounding()) return;
     downloadReportFile(
       `${reportFileBase(activeStory)}.doc`,
       buildReportHtml(activeStory, isAr ? 'ar' : 'en', { forWord: true, grounding }),

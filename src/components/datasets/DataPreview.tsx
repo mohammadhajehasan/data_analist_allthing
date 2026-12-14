@@ -583,7 +583,12 @@ export const DataPreview: React.FC<DataPreviewProps> = ({ dataset, onClose }) =>
           </span>
           <span>
             {isAr ? 'جودة البيانات:' : 'Health:'}{' '}
-            <strong className="text-[#24a148]">{dataset.profile?.quality.overallScore || 96}%</strong>
+            {/* بلا توصيف = غير مقيس؛ الرقم الاحتياطي السابق (96%) لم يُحسب أبدًا. */}
+            <strong className={dataset.profile?.quality.overallScore == null ? 'text-[var(--cds-text-03)]' : 'text-[#24a148]'}>
+              {dataset.profile?.quality.overallScore == null
+                ? (isAr ? 'غير مقيس' : 'Not measured')
+                : `${Number(dataset.profile.quality.overallScore.toFixed(1))}%`}
+            </strong>
           </span>
         </div>
       </div>

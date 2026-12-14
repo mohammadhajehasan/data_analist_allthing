@@ -29,6 +29,12 @@ import {
   routerPlusChat,
   routerPlusListModels,
 } from './server/routerplus';
+import {
+  diagnoseProvider,
+  configuredProviders,
+  type DiagnosticProviderId,
+} from './server/providerDiagnostics';
+import { recordAiSpend, getSpendToday } from './server/aiSpend';
 import { registerAnalystRoutes } from './server/analystRoutes';
 import { registerDecisionRoutes } from './server/decisionRoutes';
 import {
@@ -1144,6 +1150,17 @@ app.post('/api/ai/sandbox/query', aiServerKeyQuotaGuard, async (req, res) => {
 
     const estimatedCostUsd = ((promptTokens * promptRate) + (completionTokens * completionRate)) / 1000000;
 
+    // تتبّع التكلفة لكل مستخدم/نموذج. محلي أو مجاني؟ لا يُسجَّل بلا داعٍ.
+    if (!result.isLocal && estimatedCostUsd > 0) {
+      const spendCaller = await authUserFromReq(req).catch(() => null);
+      void recordAiSpend({
+        callerId: spendCaller ? `user:${spendCaller.id}` : `ip:${req.ip || 'unknown'}`,
+        model: result.modelUsed || model,
+        tokens: totalTokens,
+        costUsd: estimatedCostUsd,
+      });
+    }
+
     return res.json({
       success: true,
       text: responseText,
@@ -1932,6 +1949,34 @@ app.get('/api/ai/ollama/tags', async (req, res) => {
 
 // 1e. Dynamic Model Discovery for Cloud Providers
 // Fetches supported models from provider APIs based on API keys and sorts by cost (free first)
+// ---------------------------------------------------------------------------
+// تشخيص المزوّدين: فحص واحد لكل مزوّد يثبت أن المفتاح والشبكة يعملان.
+// لا يُرسل prompt ولا يُستهلك رصيد — نداء قائمة النماذج فقط، بلا إعادة محاولة.
+// ---------------------------------------------------------------------------
+app.get('/api/ai/provider-diagnostics', (_req, res) => {
+  res.json({ providers: configuredProviders() });
+});
+
+// استهلاك اليوم: عدد الطلبات والتوكنات والتكلفة التقديرية لكل نموذج.
+app.get('/api/ai/usage', async (req, res) => {
+  const caller = await authUserFromReq(req);
+  if (!caller) return res.status(401).json({ error: 'Session required.' });
+  const summary = await getSpendToday(`user:${caller.id}`);
+  res.json({ ...summary, estimated: true });
+});
+
+app.post('/api/ai/provider-diagnostics', async (req, res) => {
+  const provider = String(req.body?.provider || '').toLowerCase() as DiagnosticProviderId;
+  const known = configuredProviders().map((entry) => entry.provider);
+  if (!known.includes(provider)) {
+    return res.status(400).json({ error: `Unknown provider: ${provider || '(empty)'}` });
+  }
+  const apiKey = typeof req.body?.apiKey === 'string' ? req.body.apiKey : undefined;
+  const endpointUrl = typeof req.body?.endpointUrl === 'string' ? req.body.endpointUrl : undefined;
+  const result = await diagnoseProvider({ provider, apiKey, endpointUrl });
+  res.json({ result });
+});
+
 app.post('/api/ai/fetch-models', async (req, res) => {
   let { provider, apiKey, endpointUrl } = req.body;
 
@@ -3702,7 +3747,7 @@ Always return pure, strictly valid JSON conforming to the requested schema.`;
 - Name: "${dataset?.name || 'Enterprise Dataset'}"
 - Records: ${dataset?.rowCount || rows.length} rows, ${columns.length} columns
 - Attributes: ${columns.map((c: any) => `${c.name} (${c.type})`).join(', ')}
-- Quality Score: ${dataset?.profile?.quality?.overallScore || 96}%
+- Quality Score: ${dataset?.profile?.quality?.overallScore == null ? 'not measured (run profiling first)' : `${dataset.profile.quality.overallScore}%`}
 - Focus Angle: "${focusAngle}" (e.g., comprehensive, financial_growth, anomaly_risk, customer_demographics, operational_efficiency)
 - Key Metrics Sample: Total ${primaryNumCol} = ${totalPrimaryVal.toFixed(2)}, Average = ${avgPrimaryVal.toFixed(2)}
 - Top Categories: ${chart1Data.map(c => `${c.name}: ${c.value}`).slice(0, 5).join(', ')}
@@ -3963,7 +4008,7 @@ Respond STRICTLY in valid JSON matching this schema:
         providerUsed: provider,
         modelUsed: aiResult.modelUsed,
         durationMs,
-        qualityScore: dataset?.profile?.quality?.overallScore || 96,
+        qualityScore: dataset?.profile?.quality?.overallScore ?? null,
       };
 
       serverAuditLogs.unshift({
@@ -4005,7 +4050,7 @@ app.post('/api/profiling/summarize', aiServerKeyQuotaGuard, async (req, res) => 
 
   try {
     const prompt = `Provide a concise 2-3 sentence executive statistical summary of this dataset's profiling:
-Name: ${dataset?.name}, Rows: ${dataset?.rowCount}, Columns: ${dataset?.columnCount || dataset?.columns?.length}, Quality: ${dataset?.profile?.quality?.overallScore || 95}%.
+Name: ${dataset?.name}, Rows: ${dataset?.rowCount}, Columns: ${dataset?.columnCount || dataset?.columns?.length}, Quality: ${dataset?.profile?.quality?.overallScore == null ? 'not measured' : `${dataset.profile.quality.overallScore}%`}.
 Language: ${language}`;
 
     const aiResult = await callUniversalAI({

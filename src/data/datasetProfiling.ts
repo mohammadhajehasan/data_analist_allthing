@@ -156,30 +156,115 @@ export function detectAnomalies(rows: Record<string, any>[], columns: DatasetCol
   return anomalies.slice(0, 15);
 }
 
+/**
+ * كيف تُقاس الدرجات الثلاث — كل قيمة تُحسب من الصفوف، ولا شيء ثابت:
+ *
+ *  completeness = 100 − (الخلايا الفارغة ÷ كل الخلايا) × 100
+ *  uniqueness   = (الصفوف الفريدة ÷ الصفوف المفحوصة) × 100
+ *  validity     = 100 − (الخلايا المخالفة لنوع عمودها ÷ كل الخلايا) × 100
+ *
+ * uniqueness تُقاس على عيّنة أولى بحد أقصى UNIQUENESS_SAMPLE_SIZE صف، لأن
+ * مجموعة 250 ألف صف تُنتج Set ضخمًا في المتصفح. العينة تُعلن في `quality`
+ * كي يعرف القارئ أن الرقم تقديري لا شامل.
+ */
+export const UNIQUENESS_SAMPLE_SIZE = 20_000;
+
+export interface QualityComputation {
+  completenessScore: number;
+  uniquenessScore: number;
+  validityScore: number;
+  overallScore: number;
+  issuesCount: number;
+  duplicateRows: number;
+  invalidCells: number;
+  sampledRows: number;
+}
+
+/** هل القيمة تطابق نوع عمودها؟ النص الفارغ ليس صالحًا (هو نقص لا خطأ). */
+export function isValueValidForType(value: any, type: DatasetColumn['type']): boolean {
+  if (value === null || value === undefined) return false;
+  const text = String(value).trim();
+  if (text === '') return false;
+  switch (type) {
+    case 'integer':
+      return /^[-+]?\d+$/.test(text.replace(/,/g, ''));
+    case 'float':
+      return Number.isFinite(Number(text.replace(/,/g, '')));
+    case 'boolean':
+      return /^(true|false|0|1|yes|no)$/i.test(text);
+    case 'date':
+      return !Number.isNaN(Date.parse(text));
+    default:
+      return true;
+  }
+}
+
+export function computeQuality(
+  rows: Record<string, any>[],
+  columns: DatasetColumn[],
+): QualityComputation {
+  const totalCells = rows.length * columns.length;
+  let nulls = 0;
+  let invalidCells = 0;
+
+  for (const row of rows) {
+    for (const column of columns) {
+      const value = row?.[column.name];
+      if (value === null || value === undefined || String(value).trim() === '') {
+        nulls += 1;
+        continue;
+      }
+      if (!isValueValidForType(value, column.type)) invalidCells += 1;
+    }
+  }
+
+  // صفوف مكرّرة تمامًا: مفتاح واحد لكل الصفوف بعد التطبيع (حالة أحرف + مسافات).
+  const sample = rows.length > UNIQUENESS_SAMPLE_SIZE
+    ? rows.slice(0, UNIQUENESS_SAMPLE_SIZE)
+    : rows;
+  const keys = new Set<string>();
+  for (const row of sample) {
+    keys.add(columns.map(column => String(row?.[column.name] ?? '').trim().toLowerCase()).join('\u0001'));
+  }
+  const duplicateRows = sample.length - keys.size;
+
+  const completenessScore = totalCells ? 100 - (nulls / totalCells) * 100 : 0;
+  const uniquenessScore = sample.length ? (keys.size / sample.length) * 100 : 0;
+  const validityScore = totalCells ? 100 - (invalidCells / totalCells) * 100 : 0;
+  const round = (value: number) => Number(value.toFixed(1));
+
+  return {
+    completenessScore: round(completenessScore),
+    uniquenessScore: round(uniquenessScore),
+    validityScore: round(validityScore),
+    overallScore: round(completenessScore * 0.4 + uniquenessScore * 0.3 + validityScore * 0.3),
+    issuesCount: nulls + invalidCells + duplicateRows,
+    duplicateRows,
+    invalidCells,
+    sampledRows: sample.length,
+  };
+}
+
 export function generateProfile(dataset: Omit<Dataset, 'profile'>): DatasetProfile {
   const columnStats: Record<string, ColumnStats> = {};
-  let totalNulls = 0;
-  let totalCells = dataset.rowCount * dataset.columns.length;
 
   dataset.columns.forEach(col => {
     const colValues = dataset.data.map(row => row[col.name]);
-    const stats = calculateColumnStats(colValues, col.type, col.name);
-    columnStats[col.name] = stats;
-    totalNulls += stats.nullCount;
+    columnStats[col.name] = calculateColumnStats(colValues, col.type, col.name);
   });
 
-  const completenessScore = Number((100 - (totalNulls / (totalCells || 1)) * 100).toFixed(1));
-  const uniquenessScore = 94.5;
-  const validityScore = 98.2;
-  const overallScore = Number(((completenessScore * 0.4) + (uniquenessScore * 0.3) + (validityScore * 0.3)).toFixed(1));
+  const computed = computeQuality(dataset.data, dataset.columns);
+  const { overallScore } = computed;
 
   const quality: DatasetQuality = {
-    completenessScore,
-    uniquenessScore,
-    validityScore,
+    completenessScore: computed.completenessScore,
+    uniquenessScore: computed.uniquenessScore,
+    validityScore: computed.validityScore,
     overallScore,
-    badge: overallScore >= 90 ? 'EXCELLENT' : overallScore >= 75 ? 'GOOD' : 'NEEDS_ATTENTION',
-    issuesCount: Math.floor(totalNulls / 2),
+    badge: overallScore >= 90 ? 'EXCELLENT' : overallScore >= 75 ? 'GOOD' : overallScore >= 50 ? 'NEEDS_ATTENTION' : 'POOR',
+    issuesCount: computed.issuesCount,
+    measured: true,
+    uniquenessSampleSize: computed.sampledRows,
   };
 
   const anomalies = detectAnomalies(dataset.data, dataset.columns);
@@ -193,6 +278,6 @@ export function generateProfile(dataset: Omit<Dataset, 'profile'>): DatasetProfi
     quality,
     columnStats,
     anomalies,
-    aiSummary: `Dataset contains ${dataset.rowCount} records across ${dataset.columnCount} attributes. Overall data health is ${quality.badge} (${overallScore}%), with ${anomalies.length} statistical outliers identified for investigation.`,
+    aiSummary: `Dataset contains ${dataset.rowCount} records across ${dataset.columnCount} attributes. Overall data health is ${quality.badge} (${overallScore}%) — completeness ${computed.completenessScore}%, uniqueness ${computed.uniquenessScore}%${computed.sampledRows < dataset.rowCount ? ` (sampled ${computed.sampledRows.toLocaleString('en-US')} rows)` : ''}, validity ${computed.validityScore}%. ${computed.duplicateRows} duplicate row(s) and ${computed.invalidCells} type-invalid cell(s) found; ${anomalies.length} statistical outlier(s) listed for investigation.`,
   };
 }

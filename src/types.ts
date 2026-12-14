@@ -68,6 +68,13 @@ export interface DatasetQuality {
   overallScore: number;
   badge: 'EXCELLENT' | 'GOOD' | 'NEEDS_ATTENTION' | 'POOR';
   issuesCount: number;
+  /**
+   * True when the three sub-scores were computed from the rows. Older saved
+   * profiles predate this flag: treat them as measured only when a score exists.
+   */
+  measured?: boolean;
+  /** Rows inspected for duplicate detection when the dataset is large. */
+  uniquenessSampleSize?: number;
 }
 
 export interface DatasetProfile {

@@ -212,7 +212,8 @@ export const DataLineageView: React.FC<DataLineageViewProps> = ({
             uri: manifest.sources[0]?.sourceHost || 'in-memory://carbon',
           },
           dataQuality: {
-            score: dataset.profile?.quality.overallScore || 95,
+            // 0 يعني «لا توصيف بعد» في بيانات النسب؛ لا يُدّعى قياس لم يجرِ.
+            score: dataset.profile?.quality.overallScore ?? 0,
             slaStatus: manifest.slaStatus,
           },
         },
@@ -665,8 +666,10 @@ export const DataLineageView: React.FC<DataLineageViewProps> = ({
                   </div>
                   <div className="bg-[var(--cds-layer-01)]/60 p-2 border border-white/10">
                     <span className="text-[10px] text-[var(--cds-text-03)] block">{isAr ? 'مؤشر الجودة' : 'Quality Health'}</span>
-                    <span className="text-[#42be65] font-bold">
-                      {dataset.profile?.quality.overallScore || 95}%
+                    <span className={dataset.profile?.quality.overallScore == null ? 'text-[var(--cds-text-03)] font-bold' : 'text-[#42be65] font-bold'}>
+                      {dataset.profile?.quality.overallScore == null
+                        ? (isAr ? 'غير مقيس' : 'Not measured')
+                        : `${Number(dataset.profile.quality.overallScore.toFixed(1))}%`}
                     </span>
                   </div>
                   <div className="bg-[var(--cds-layer-01)]/60 p-2 border border-white/10">

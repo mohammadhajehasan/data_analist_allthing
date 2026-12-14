@@ -243,7 +243,7 @@ const SeasonalIndicesSpark: React.FC<{
 };
 
 export const ModelingStudio = React.forwardRef<any, any>((props, ref) => {
-  const { addChatMessage, activeChatSession, setModelingResult, theme, language, toast } = useApp();
+  const { addChatMessage, activeChatSession, setModelingResult, theme, language, toast, activeDataset, loadDatasetRows } = useApp();
   const isDark = theme === 'g90' || theme === 'g100';
   const [rawJsonData, setRawJsonData] = useState<any[]>([]);
   const [headers, setHeaders] = useState<string[]>([]);
@@ -763,8 +763,90 @@ export const ModelingStudio = React.forwardRef<any, any>((props, ref) => {
     }, 150);
   };
 
+  /**
+   * تطبيق مجموعة البيانات النشطة على الاستوديو — المصدر الافتراضي الآن.
+   *
+   * الصفحة تقرأ المجموعة النشطة تلقائيًا عند فتحها: لا تصدير CSV ولا رفع ملف.
+   * إن لم تكن الصفوف محمّلة (تحميل كسول) تُطلب مرة واحدة وتُعلَّم بالمعرّف كي
+   * لا يتكرّر الطلب. ملف يرفعه المستخدم يدويًا يتغلّب على المصدر التلقائي، ولا
+   * يُستبدل عمله بلا طلب منه؛ زر «إعادة تحميل» في الصفحة يعيد المجموعة.
+   */
+  const loadedDatasetIdRef = useRef<string>('');
+  const datasetRequestRef = useRef<string>('');
+
+  const applyActiveDataset = (dataset: any, announce: boolean): boolean => {
+    if (!dataset || !Array.isArray(dataset.columns) || dataset.columns.length === 0) return false;
+    const rows = Array.isArray(dataset.data) ? dataset.data : [];
+    if (rows.length === 0) return false;
+    const headerRow = dataset.columns.map((column: any) => column.name);
+    const dataRows = rows.map((row: Record<string, any>) => headerRow.map((name: string) => row?.[name] ?? null));
+    setHeaders(headerRow);
+    setRawJsonData(dataRows);
+    setXAxisCols(headerRow.slice(0, Math.max(1, headerRow.length - 1)));
+    setYAxisCol(headerRow[headerRow.length - 1] || headerRow[0]);
+    setKmeansClusters(null);
+    setResult(null);
+    setIsParsed(true);
+    loadedDatasetIdRef.current = dataset.id;
+    addLog(`Loaded "${dataset.name}" from Datasets: ${dataRows.length} rows, ${headerRow.length} columns.`);
+    if (announce) {
+      toast({
+        title: language === 'ar' ? 'حُمّلت المجموعة النشطة' : 'Active dataset loaded',
+        description: language === 'ar'
+          ? `${dataRows.length.toLocaleString('en-US')} صفًا و${headerRow.length} حقلًا — بلا رفع ملف.`
+          : `${dataRows.length.toLocaleString('en-US')} rows and ${headerRow.length} columns — no file upload.`,
+        variant: 'success',
+      });
+    }
+    return true;
+  };
+
+  // القراءة المباشرة: مجرد فتح الصفحة يكفي. مصدر واحد للحقيقة هو activeDataset.
+  useEffect(() => {
+    const dataset = activeDataset;
+    if (!dataset?.id || loadedDatasetIdRef.current === dataset.id) return;
+    if (!Array.isArray(dataset.columns) || dataset.columns.length === 0) return;
+    if (Array.isArray(dataset.data) && dataset.data.length > 0) {
+      applyActiveDataset(dataset, false);
+      return;
+    }
+    if (dataset.dataLoading) return;
+    if (datasetRequestRef.current === dataset.id) return;
+    datasetRequestRef.current = dataset.id;
+    void loadDatasetRows(dataset.id).then(loaded => {
+      if (loaded) applyActiveDataset(loaded, false);
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeDataset?.id, activeDataset?.data?.length, activeDataset?.dataLoading, loadDatasetRows]);
+
+  const loadActiveDataset = (): boolean => {
+    const dataset = activeDataset;
+    if (!dataset || !Array.isArray(dataset.columns) || dataset.columns.length === 0) {
+      toast({
+        title: language === 'ar' ? 'لا توجد مجموعة نشطة' : 'No active dataset',
+        description: language === 'ar'
+          ? 'اختر مجموعة من صفحة مجموعات البيانات أولًا.'
+          : 'Choose a dataset on the Datasets page first.',
+        variant: 'warning',
+      });
+      return false;
+    }
+    if (!Array.isArray(dataset.data) || dataset.data.length === 0) {
+      toast({
+        title: language === 'ar' ? 'الصفوف غير محمّلة' : 'Rows not loaded',
+        description: language === 'ar'
+          ? 'جارٍ تحميل الصفوف؛ أعد المحاولة بعد لحظة.'
+          : 'Rows are loading; try again in a moment.',
+        variant: 'warning',
+      });
+      return false;
+    }
+    return applyActiveDataset(dataset, true);
+  };
+
   useImperativeHandle(ref, () => ({
     calculateModel,
+    loadActiveDataset,
     getSelectedOptions: () => ({ selectedType, xAxisCols, yAxisCol, degree, includeInteractions })
   }));
 

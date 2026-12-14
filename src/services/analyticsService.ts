@@ -58,6 +58,8 @@ export const ANALYTICS_EVENTS = {
   onboardingCompleted: 'onboarding_tour_completed',
   onboardingSkipped: 'onboarding_tour_skipped',
   consentGranted: 'analytics_consent_granted',
+  // قياس التشغيل: هل نجح مزوّد AI فعلًا؟ لا يُرسل المفتاح ولا نص المطالبة.
+  providerDiagnosticsRun: 'provider_diagnostics_run',
 } as const;
 
 export type AnalyticsEvent = (typeof ANALYTICS_EVENTS)[keyof typeof ANALYTICS_EVENTS];

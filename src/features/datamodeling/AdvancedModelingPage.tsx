@@ -6,6 +6,7 @@ import { MergedDataPreviewTable } from '../../components/datamodeling/MergedData
 import { ExportModelModal } from '../../components/datamodeling/ExportModelModal';
 import { SavedModelsDrawer, SavedModelItem } from '../../components/datamodeling/SavedModelsDrawer';
 import { ModelingStudio } from '../../components/ModelingStudio';
+import { ModelCardPanel } from '../../components/datamodeling/ModelCardPanel';
 import { ModelPerformanceComparison } from '../../components/datamodeling/ModelPerformanceComparison';
 import {
   Workflow,
@@ -471,16 +472,27 @@ export const AdvancedModelingPage: React.FC = () => {
             <span className="text-xs font-mono text-[var(--cds-text-02)]">
               {isAr ? 'أداة تحليل الانحدار الخطي ومتعدد الحدود ومقارنة المتغيرات الإحصائية' : 'Multivariate Linear & Polynomial Regression Analysis Engine'}
             </span>
-            <button
-              onClick={handleBridgeCalculation}
-              className="btn-primary flex items-center gap-2 text-xs font-semibold cursor-pointer"
-            >
-              <Play className="w-3.5 h-3.5 fill-current" />
-              <span>{isAr ? 'حساب وحفظ النموذج النشط' : 'Calculate Active Model'}</span>
-            </button>
+            <div className="flex items-center gap-2">
+              <button
+                onClick={() => modelingRef.current?.loadActiveDataset?.()}
+                className="btn-secondary flex items-center gap-2 text-xs font-semibold cursor-pointer"
+                title={isAr ? 'الصفحة تقرأ المجموعة النشطة تلقائيًا؛ هذا الزر يعيد تحميلها بعد تعديل البيانات' : 'The page reads the active dataset automatically; this button reloads it after a data change'}
+              >
+                <Database className="w-3.5 h-3.5" />
+                <span>{isAr ? 'إعادة تحميل المجموعة النشطة' : 'Reload Active Dataset'}</span>
+              </button>
+              <button
+                onClick={handleBridgeCalculation}
+                className="btn-primary flex items-center gap-2 text-xs font-semibold cursor-pointer"
+              >
+                <Play className="w-3.5 h-3.5 fill-current" />
+                <span>{isAr ? 'حساب وحفظ النموذج النشط' : 'Calculate Active Model'}</span>
+              </button>
+            </div>
           </div>
 
           <ModelingStudio ref={modelingRef} />
+          <ModelCardPanel />
         </div>
       )}
 

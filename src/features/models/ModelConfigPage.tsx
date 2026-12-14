@@ -40,6 +40,7 @@ import ActiveAiBadge from '../../components/ai/ActiveAiBadge';
 import { AIProviderId, AIPrivacyMode, AIModelDefinition } from '../../types';
 import { checkOllamaEngineHealth, OllamaHealthResult } from '../../services/aiService';
 import { JsonRpcGatewayPanel } from '../../components/ai/JsonRpcGatewayPanel';
+import { ProviderDiagnosticsPanel } from '../../components/ai/ProviderDiagnosticsPanel';
 import { checkAiAccess, aiAccessBlockMessage, fetchServerAiProviders, aiAuthHeaders } from '../../utils/aiAccessGuard';
 import { AI_KEY_FOCUS_EVENT, consumePendingAiKeyFocus } from '../../utils/aiKeyFocus';
 
@@ -86,7 +87,7 @@ export const ModelConfigPage: React.FC = () => {
   const isAr = language === 'ar';
 
   // Navigation Tabs
-  const [activeTab, setActiveTab] = useState<'providers' | 'sandbox' | 'tokens' | 'privacy' | 'docs' | 'jsonrpc'>('providers');
+  const [activeTab, setActiveTab] = useState<'providers' | 'sandbox' | 'tokens' | 'privacy' | 'docs' | 'jsonrpc' | 'diagnostics'>('providers');
 
   // Provider config sub-selection
   const [selectedProviderId, setSelectedProviderId] = useState<AIProviderId>('ollama');
@@ -618,6 +619,18 @@ export const ModelConfigPage: React.FC = () => {
         </button>
 
         <button
+          onClick={() => setActiveTab('diagnostics')}
+          className={`h-9 px-3.5 sm:px-4 text-xs font-semibold flex items-center gap-2 transition-all rounded-xs whitespace-nowrap cursor-pointer ${
+            activeTab === 'diagnostics'
+              ? 'bg-[var(--cds-interactive-01)] text-white shadow-xs'
+              : 'text-[var(--cds-text-02)] hover:text-[var(--cds-text-01)] hover:bg-[var(--cds-layer-02)]'
+          }`}
+        >
+          <Activity className="w-4 h-4 text-[#33b1ff]" />
+          <span>{isAr ? 'تشخيص المزوّدين' : 'Provider Diagnostics'}</span>
+        </button>
+
+        <button
           onClick={() => setActiveTab('docs')}
           className={`h-9 px-3.5 sm:px-4 text-xs font-semibold flex items-center gap-2 transition-all rounded-xs whitespace-nowrap cursor-pointer ${
             activeTab === 'docs'
@@ -1132,6 +1145,9 @@ export const ModelConfigPage: React.FC = () => {
       )}
 
       {/* TAB 2: AI SANDBOX (منطقة التجربة السريعة) */}
+      {/* TAB: PROVIDER DIAGNOSTICS — «مضبوط» لا يعني «يعمل» */}
+      {activeTab === 'diagnostics' && <ProviderDiagnosticsPanel isAr={isAr} />}
+
       {activeTab === 'sandbox' && (
         <div className="bg-[var(--cds-layer-01)] p-6 border border-[var(--cds-border-subtle)] space-y-6 shadow-sm">
           

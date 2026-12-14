@@ -740,7 +740,8 @@ export const DatasetsPage: React.FC = () => {
                     const isActive = ds.id === activeDataset?.id;
                     const isPreviewed = ds.id === currentPreviewDataset?.id;
                     const isSelected = selectedDatasetIds.includes(ds.id);
-                    const qualityScore = ds.profile?.quality.overallScore || 95;
+                    // بلا توصيف = غير مقيس. لا رقم احتياطي: 95% الوهمية كانت تُقرأ كقياس حقيقي.
+                    const qualityScore = ds.profile?.quality.overallScore ?? null;
 
                     return (
                       <tr
@@ -809,12 +810,16 @@ export const DatasetsPage: React.FC = () => {
                             <div className="w-16 h-2 bg-[var(--cds-layer-01)] border border-[var(--cds-border-subtle)] overflow-hidden">
                               <div
                                 className={`h-full ${
-                                  qualityScore > 85 ? 'bg-[#24a148]' : qualityScore > 70 ? 'bg-[#f1c21b]' : 'bg-[#da1e28]'
+                                  qualityScore === null
+                                    ? 'bg-[var(--cds-border-strong)]'
+                                    : qualityScore > 85 ? 'bg-[#24a148]' : qualityScore > 70 ? 'bg-[#f1c21b]' : 'bg-[#da1e28]'
                                 }`}
-                                style={{ width: `${qualityScore}%` }}
+                                style={{ width: `${qualityScore ?? 0}%` }}
                               />
                             </div>
-                            <span className="font-mono text-[11px] font-bold text-[var(--cds-text-01)]">{qualityScore}%</span>
+                            <span className={`font-mono text-[11px] font-bold ${qualityScore === null ? 'text-[var(--cds-text-03)]' : 'text-[var(--cds-text-01)]'}`}>
+                              {qualityScore === null ? (isAr ? 'غير مقيس' : 'Not measured') : `${Number(qualityScore.toFixed(1))}%`}
+                            </span>
                           </div>
                         </td>
                         <td className="px-4 py-4">
