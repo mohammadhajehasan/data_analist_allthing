@@ -35,7 +35,8 @@ export const ProfilingPage: React.FC = () => {
   );
 
   const profile = activeDataset?.profile;
-  if (!profile) {
+  // توصيف محفوظ من إصدارٍ أقدم قد يخلو من كتلة quality — لا نُسقط الصفحة بسببه.
+  if (!profile || !profile.quality) {
     return (
       <EmptyState
         icon={<Database className="w-12 h-12" />}

@@ -318,7 +318,7 @@ export const Header: React.FC<{ onOpenFlags: () => void }> = ({ onOpenFlags }) =
                     <div className="truncate">
                       <div className="font-medium truncate">{ds.name}</div>
                       <div className={`text-[10px] ${ds.id === activeDataset?.id ? 'text-white/80' : 'text-[var(--cds-text-03)]'}`}>
-                        {ds.format.toUpperCase()} • {ds.rowCount.toLocaleString()} {t.common.rows} • {ds.columnCount} {t.common.columns}
+                        {(ds.format || 'csv').toUpperCase()} • {(ds.rowCount ?? 0).toLocaleString()} {t.common.rows} • {ds.columnCount ?? 0} {t.common.columns}
                       </div>
                     </div>
                     {ds.id === activeDataset?.id && <Check className="w-4 h-4 text-white shrink-0" />}

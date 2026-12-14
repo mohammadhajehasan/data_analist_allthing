@@ -3,8 +3,8 @@
  * Talks to /api/auth/*; stores the session token in localStorage ('carbon_auth_token').
  * The first registered account automatically becomes admin (server-side rule).
  */
-import React, { useEffect, useState } from 'react';
-import { Lock, Mail, User as UserIcon, LogIn, UserPlus, ShieldCheck, Database, BarChart3, Eye, EyeOff, Languages, KeyRound, Smartphone } from 'lucide-react';
+import React, { useEffect, useRef, useState } from 'react';
+import { Lock, Mail, User as UserIcon, LogIn, UserPlus, ShieldCheck, Database, BarChart3, Eye, EyeOff, Languages, KeyRound, Smartphone, FileText, Table } from 'lucide-react';
 import { ResetPasswordPanel, PhoneWithCountryCode } from './ResetPasswordPanel';
 import { PHONE_COUNTRIES, validatePhoneNational } from '../../utils/phoneCountries';
 
@@ -22,6 +22,46 @@ function readLoginLanguage(): LoginLanguage {
 
 interface LoginPageProps {
   onAuthSuccess: (user: { id: string; email: string; name: string; role: string }) => void;
+}
+
+/**
+ * يشغّل فيديو الخلفية فقط عندما يسمح الجهاز بذلك:
+ *  - prefers-reduced-motion → صورة ثابتة.
+ *  - Save-Data أو اتصال بطيء → صورة ثابتة.
+ * الفيديو إضافة جمالية، ولا يجوز أن يستهلك بيانات مستخدم لا يريدها.
+ */
+/** سطح المكتب (lg = 1024px): على الموبايل لا نضع عنصر <video> في الصفحة أصلًا. */
+function useIsDesktop(): boolean {
+  const [isDesktop, setIsDesktop] = useState(false);
+  useEffect(() => {
+    const query = window.matchMedia('(min-width: 1024px)');
+    const update = () => setIsDesktop(query.matches);
+    update();
+    // كلاهما: change لا يُطلق دائمًا عند تغيير مقاس النافذة برمجيًا.
+    query.addEventListener('change', update);
+    window.addEventListener('resize', update);
+    return () => {
+      query.removeEventListener('change', update);
+      window.removeEventListener('resize', update);
+    };
+  }, []);
+  return isDesktop;
+}
+
+function useAmbientMediaAllowed(): boolean {
+  const [allowed, setAllowed] = useState(false);
+  useEffect(() => {
+    try {
+      if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+      const connection = (navigator as any).connection;
+      if (connection?.saveData) return;
+      if (connection?.effectiveType && /(^|-)2g$/.test(connection.effectiveType)) return;
+    } catch {
+      return;
+    }
+    setAllowed(true);
+  }, []);
+  return allowed;
 }
 
 const AUTH_TOKEN_KEY = 'carbon_auth_token';
@@ -64,6 +104,23 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onAuthSuccess }) => {
     const timer = setTimeout(() => setResendIn(value => Math.max(0, value - 1)), 1000);
     return () => clearTimeout(timer);
   }, [resendIn]);
+
+  // خلفية الصفحة: صورة دائمة، وفيديو قصير فقط عندما يسمح الجهاز.
+  const mediaAllowed = useAmbientMediaAllowed();
+  const isDesktop = useIsDesktop();
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  useEffect(() => {
+    if (!mediaAllowed) return;
+    // إيقاف الفيديو عند ترك التبويب: لا CPU ولا بطارية بلا مشاهدة.
+    const onVisibility = () => {
+      const video = videoRef.current;
+      if (!video) return;
+      if (document.hidden) video.pause();
+      else void video.play().catch(() => { /* المتصفح قد يرفض التشغيل التلقائي */ });
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => document.removeEventListener('visibilitychange', onVisibility);
+  }, [mediaAllowed]);
 
   /** يطلب رمز تحقق لبريد التسجيل — مستخدم في الإرسال الأول وإعادة الإرسال. */
   const sendRegisterCode = async (): Promise<boolean> => {
@@ -188,15 +245,55 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onAuthSuccess }) => {
         local: 'Your data stays in your account — never public', bcrypt: 'Passwords hashed with bcrypt',
       };
 
+  // ثلاث نقاط فقط: ماذا يفعل المستخدم هنا، لا شعارات تسويقية.
+  const highlights = isAr
+    ? [
+        { icon: Table, label: 'استيراد CSV أو SQL ثم تصفية وفحص فوري' },
+        { icon: BarChart3, label: 'توصيف إحصائي ونموذج تنبؤي في دقائق' },
+        { icon: FileText, label: 'تقرير كل رقم فيه مسند إلى بياناتك' },
+      ]
+    : [
+        { icon: Table, label: 'Import CSV or SQL, then filter and inspect instantly' },
+        { icon: BarChart3, label: 'Statistical profiling and a predictive model in minutes' },
+        { icon: FileText, label: 'A report where every number traces back to your data' },
+      ];
+
   return (
-    <div className="min-h-screen flex items-center justify-center bg-[var(--cds-background,#161616)] p-4" dir={isAr ? 'rtl' : 'ltr'} lang={lang}>
-      {/* Ambient background accents */}
-      <div className="fixed inset-0 pointer-events-none overflow-hidden" aria-hidden>
-        <div className="absolute -top-32 -start-32 w-96 h-96 rounded-full bg-blue-600/10 blur-3xl" />
-        <div className="absolute -bottom-40 -end-24 w-[28rem] h-[28rem] rounded-full bg-[#33b1ff]/8 blur-3xl" />
+    <div
+      className="relative min-h-screen bg-[#0b0f18]"
+      dir={isAr ? 'rtl' : 'ltr'}
+      lang={lang}
+    >
+      {/* خلفية كاملة الشاشة: الفيديو يغطي الصفحة كلها، والنموذج يطفو فوقه. */}
+      <div className="absolute inset-0" aria-hidden="true">
+        <img
+          src="/media/login-promo-poster.jpg"
+          alt=""
+          className="absolute inset-0 h-full w-full object-cover object-center"
+        />
+        {mediaAllowed && isDesktop && (
+          <video
+            ref={videoRef}
+            className="absolute inset-0 h-full w-full object-cover object-center"
+            autoPlay
+            muted
+            loop
+            playsInline
+            preload="metadata"
+            poster="/media/login-promo-poster.jpg"
+            tabIndex={-1}
+          >
+            <source src="/media/login-promo.webm" type="video/webm" />
+            <source src="/media/login-promo.mp4" type="video/mp4" />
+          </video>
+        )}
+        {/* تعتيم للنص: أغمق في الوسط حيث البطاقة، وأفتح عند الحواف. */}
+        <div className="absolute inset-0 bg-[#0b0f18]/45" />
+        <div className="absolute inset-0 bg-[radial-gradient(ellipse_at_center,rgba(11,15,24,0.82)_0%,rgba(11,15,24,0.55)_45%,rgba(11,15,24,0.3)_100%)]" />
       </div>
 
-      <div className="relative w-full max-w-md">
+      <div className="relative z-10 flex min-h-screen items-center justify-center p-4 py-10">
+        <div className="relative w-full max-w-md">
         {/* Language toggle — choice persists into the post-login workspace via carbon_language */}
         <div className="absolute -top-2 end-0">
           <button
@@ -214,16 +311,16 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onAuthSuccess }) => {
           <div className="inline-flex items-center justify-center w-14 h-14 rounded-2xl bg-[var(--cds-interactive-01)] shadow-lg shadow-blue-600/30 mb-3">
             <BarChart3 className="w-7 h-7 text-white" />
           </div>
-          <h1 className="text-2xl font-bold text-[var(--cds-text-01,#f4f4f4)]">
+          <h1 className="text-2xl font-bold text-white drop-shadow-[0_2px_10px_rgba(0,0,0,0.85)]">
             {T.title}
           </h1>
-          <p className="text-xs text-[var(--cds-text-03,#8d8d8d)] mt-1.5">
+          <p className="text-xs text-[#c6c6c6] mt-1.5 drop-shadow-[0_1px_6px_rgba(0,0,0,0.9)]">
             {T.subtitle}
           </p>
         </div>
 
         {/* Card */}
-        <div className="bg-[var(--cds-layer-01,#262626)] border border-[var(--cds-border-subtle,#393939)] rounded-2xl shadow-2xl p-6">
+        <div className="bg-[var(--cds-layer-01,#262626)]/95 backdrop-blur-md border border-[var(--cds-border-subtle,#393939)] rounded-2xl shadow-2xl p-6">
           {/* Mode tabs — مخفية داخل نافذة الاستعادة */}
           {forgotMode ? (
             <div className="text-center mb-5">
@@ -446,6 +543,19 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onAuthSuccess }) => {
         <div className="mt-5 flex items-center justify-center gap-4 text-[10px] text-[var(--cds-text-03,#8d8d8d)]">
           <span className="flex items-center gap-1"><Database className="w-3 h-3" /> {T.local}</span>
           <span className="flex items-center gap-1"><Lock className="w-3 h-3" /> {T.bcrypt}</span>
+        </div>
+
+        <ul className="mt-5 grid gap-2 text-[11px] text-[#d0d0d0] drop-shadow-[0_1px_6px_rgba(0,0,0,0.9)]">
+          {highlights.map(item => {
+            const Icon = item.icon;
+            return (
+              <li key={item.label} className="flex items-center gap-2">
+                <Icon className="w-3.5 h-3.5 text-[#78a9ff] shrink-0" />
+                <span>{item.label}</span>
+              </li>
+            );
+          })}
+        </ul>
         </div>
       </div>
     </div>

@@ -741,7 +741,7 @@ export const DatasetsPage: React.FC = () => {
                     const isPreviewed = ds.id === currentPreviewDataset?.id;
                     const isSelected = selectedDatasetIds.includes(ds.id);
                     // بلا توصيف = غير مقيس. لا رقم احتياطي: 95% الوهمية كانت تُقرأ كقياس حقيقي.
-                    const qualityScore = ds.profile?.quality.overallScore ?? null;
+                    const qualityScore = ds.profile?.quality?.overallScore ?? null;
 
                     return (
                       <tr

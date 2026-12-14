@@ -272,7 +272,7 @@ export const DataCleansingPanel: React.FC = () => {
 DATA COMPLIANCE HEALTH CERTIFICATE
 ====================================
 Dataset Name: ${activeDataset.name}
-Cleanliness Index: ${activeDataset.profile?.quality.overallScore == null ? 'NOT MEASURED (run profiling first)' : `${Number(activeDataset.profile.quality.overallScore.toFixed(1))}%`}
+Cleanliness Index: ${activeDataset.profile?.quality?.overallScore == null ? 'NOT MEASURED (run profiling first)' : `${Number(activeDataset.profile.quality.overallScore.toFixed(1))}%`}
 Record Count: ${activeDataset.rowCount} rows
 Audit Status: VERIFIED & COMPLIANT
 Date of Issuance: ${new Date().toLocaleDateString()}
@@ -577,7 +577,7 @@ Authority: IBM Carbon / AI Data Governance Officer
                     Dataset: {activeDataset?.name || 'Main Data Repo'}
                   </p>
                   <p className="text-[9px] font-mono text-[#24a148] font-bold">
-                    {activeDataset?.profile?.quality.overallScore == null
+                    {activeDataset?.profile?.quality?.overallScore == null
                       ? 'Cleanliness Index: not measured'
                       : `Cleanliness Index: ${Number(activeDataset.profile.quality.overallScore.toFixed(1))}% APPROVED`}
                   </p>

@@ -4,6 +4,7 @@ import { AppProvider, useApp } from './context/AppContext';
 import { LoginPage, getStoredToken, clearStoredToken } from './features/auth/LoginPage';
 import { Header } from './components/layout/Header';
 import { Sidebar } from './components/layout/Sidebar';
+import { NextStepBar } from './components/layout/NextStepBar';
 import { FeatureFlagsModal } from './components/layout/FeatureFlagsModal';
 import { readTabFromLocation, tabHref } from './utils/appRoutes';
 import { SAVE_FAILED_EVENT } from './utils/saveFailure';
@@ -248,6 +249,7 @@ const MainLayout: React.FC = () => {
         {/* Dynamic View Canvas */}
         <main id="app-main" className="flex-1 overflow-y-auto p-4 sm:p-6 lg:p-8 bg-[var(--cds-background)] transition-colors duration-150">
           <div className="max-w-7xl mx-auto">
+            <NextStepBar />
             <AppErrorBoundary>
               <Suspense fallback={<ViewFallback />}>
                 {renderActiveView()}

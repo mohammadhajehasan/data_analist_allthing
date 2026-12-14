@@ -234,8 +234,8 @@ export const SchemaCompareModal: React.FC<SchemaCompareModalProps> = ({ datasets
             <div key={ds.id} className="p-3 bg-[var(--cds-layer-01)] border border-[var(--cds-border-subtle)] space-y-1.5">
               <div className="flex items-center justify-between">
                 <span className="carbon-tag-blue text-[9px] uppercase font-mono">{ds.format}</span>
-                <span className={`text-[10px] font-mono font-bold ${ds.profile?.quality.overallScore == null ? 'text-[var(--cds-text-03)]' : 'text-[#24a148]'}`}>
-                  {ds.profile?.quality.overallScore == null
+                <span className={`text-[10px] font-mono font-bold ${ds.profile?.quality?.overallScore == null ? 'text-[var(--cds-text-03)]' : 'text-[#24a148]'}`}>
+                  {ds.profile?.quality?.overallScore == null
                     ? 'Not measured'
                     : `${Number(ds.profile.quality.overallScore.toFixed(1))}% Health`}
                 </span>

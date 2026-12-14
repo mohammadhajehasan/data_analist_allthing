@@ -55,6 +55,7 @@ import {
 import { GridSearchModal } from './GridSearchModal';
 import { PerformanceCurves } from './charts/PerformanceCurves';
 import { runKFoldCrossValidation, CrossValidationResult } from '../utils/crossValidationUtils';
+import { createLoadTracker, mapRowsToArrays, sampleRows } from '../utils/datasetLoad';
 import { InfoTooltip } from './InfoTooltip';
 import { FeatureImportanceChart, FeatureImportanceItem } from './FeatureImportanceChart';
 import { exportSelectedModelToPdf } from '../utils/modelPdfExport';
@@ -515,20 +516,33 @@ export const ModelingStudio = React.forwardRef<any, any>((props, ref) => {
   // Model PDF Export state
   const [isExportingModelPdf, setIsExportingModelPdf] = useState<boolean>(false);
 
+  // نقاط الرسم عيّنة منتظمة: 250 ألف نقطة لا تُرى على الشاشة، وبناؤها ككائنات
+  // جديدة كان يكلّف مئات المللي ثانية عند كل تحميل. التدريب يقرأ الصفوف كاملة.
+  const PLOT_SAMPLE_ROWS = 8_000;
   const prepareData = (xAxisList: string[], yAxis: string): DataPoint[] => {
     if (xAxisList.length === 0 || !yAxis || rawJsonData.length === 0) return [];
     const xIndexes = xAxisList.map(x => headers.indexOf(x));
     const yIndex = headers.indexOf(yAxis);
-    
-    return rawJsonData
-      .map((row, idx) => ({
+    const stride = rawJsonData.length > PLOT_SAMPLE_ROWS
+      ? Math.ceil(rawJsonData.length / PLOT_SAMPLE_ROWS)
+      : 1;
+
+    const points: DataPoint[] = [];
+    for (let idx = 0; idx < rawJsonData.length; idx += stride) {
+      const row = rawJsonData[idx];
+      const x = parseFloat(row[xIndexes[0]]);
+      const y = parseFloat(row[yIndex]);
+      const features = xIndexes.map(i => parseFloat(row[i]));
+      if (isNaN(x) || isNaN(y) || !features.every(f => !isNaN(f))) continue;
+      points.push({
         index: idx + 1,
-        x: parseFloat(row[xIndexes[0]]), // Primary X for 2D plotting
+        x, // Primary X for 2D plotting
         z: xIndexes.length > 1 ? parseFloat(row[xIndexes[1]]) : undefined, // Secondary X for 3D
-        features: xIndexes.map(i => parseFloat(row[i])), // All features
-        y: parseFloat(row[yIndex]),
-      }))
-      .filter(row => !isNaN(row.x) && !isNaN(row.y) && row.features.every(f => !isNaN(f)));
+        features,
+        y,
+      });
+    }
+    return points;
   };
 
   const data = useMemo(() => prepareData(xAxisCols, yAxisCol), [rawJsonData, headers, xAxisCols, yAxisCol]);
@@ -773,13 +787,55 @@ export const ModelingStudio = React.forwardRef<any, any>((props, ref) => {
    */
   const loadedDatasetIdRef = useRef<string>('');
   const datasetRequestRef = useRef<string>('');
+  const [datasetLoadProgress, setDatasetLoadProgress] = useState<{ done: number; total: number; name: string } | null>(null);
+  // رقم كل تحميل. تحميل أحدث يلغي الأقدم بدل أن يُرفض: تبديل المجموعة أثناء
+  // التحميل يجب أن يعرض المجموعة الجديدة، لا أن يترك القديمة أو لا شيء.
+  const datasetLoadTrackerRef = useRef(createLoadTracker());
+  const datasetLoadIdRef = useRef<string>('');
+  const activeDatasetIdRef = useRef<string>('');
 
-  const applyActiveDataset = (dataset: any, announce: boolean): boolean => {
+  /**
+   * تطبيق مجموعة البيانات النشطة على الاستوديو — المصدر الافتراضي الآن.
+   *
+   * الصفحة تقرأ المجموعة النشطة تلقائيًا عند فتحها: لا تصدير CSV ولا رفع ملف.
+   * إن لم تكن الصفوف محمّلة (تحميل كسول) تُطلب مرة واحدة وتُعلَّم بالمعرّف كي
+   * لا يتكرّر الطلب. ملف يرفعه المستخدم يدويًا يتغلّب على المصدر التلقائي، ولا
+   * يُستبدل عمله بلا طلب منه؛ زر «إعادة تحميل» في الصفحة يعيد المجموعة.
+   *
+   * القياس (250,000 صف × 11 حقلًا): التحويل المتزامن 71ms داخل Node، وأكثر في
+   * المتصفح مع بقاء الشاشة مجمّدة طوال الوقت. لذلك يُنفَّذ التحويل على دفعات
+   * 20,000 صف مع إتاحة الرسم بينها، ويظهر شريط تقدّم واضح.
+   */
+  const applyActiveDataset = async (dataset: any, announce: boolean): Promise<boolean> => {
     if (!dataset || !Array.isArray(dataset.columns) || dataset.columns.length === 0) return false;
-    const rows = Array.isArray(dataset.data) ? dataset.data : [];
-    if (rows.length === 0) return false;
+    const sourceRows: any[] = Array.isArray(dataset.data) ? dataset.data : [];
+    if (sourceRows.length === 0) return false;
+
+    // حدّ صريح: 500 ألف صف سقف الاستوديو. فوقه عيّنة منتظمة تُعلَن للمستخدم.
+    const { rows, sampled, originalLength } = sampleRows(sourceRows);
+
+    const token = datasetLoadTrackerRef.current.start();
+    const isCurrent = () => datasetLoadTrackerRef.current.isCurrent(token);
+    datasetLoadIdRef.current = dataset.id;
     const headerRow = dataset.columns.map((column: any) => column.name);
-    const dataRows = rows.map((row: Record<string, any>) => headerRow.map((name: string) => row?.[name] ?? null));
+    const total = rows.length;
+    let dataRows: any[][] | null = null;
+
+    try {
+      dataRows = await mapRowsToArrays(rows, headerRow, {
+        onProgress: (done) => setDatasetLoadProgress({ done, total, name: dataset.name }),
+        isCancelled: () => !isCurrent(),
+      });
+      // بدأ تحميل أحدث: لا تلمس حالة الاستوديو.
+      if (!dataRows) return false;
+    } finally {
+      if (isCurrent()) {
+        setDatasetLoadProgress(null);
+        datasetLoadIdRef.current = '';
+      }
+    }
+
+    if (!isCurrent() || !dataRows) return false;
     setHeaders(headerRow);
     setRawJsonData(dataRows);
     setXAxisCols(headerRow.slice(0, Math.max(1, headerRow.length - 1)));
@@ -788,7 +844,7 @@ export const ModelingStudio = React.forwardRef<any, any>((props, ref) => {
     setResult(null);
     setIsParsed(true);
     loadedDatasetIdRef.current = dataset.id;
-    addLog(`Loaded "${dataset.name}" from Datasets: ${dataRows.length} rows, ${headerRow.length} columns.`);
+    addLog(`Loaded "${dataset.name}" from Datasets: ${dataRows.length} rows, ${headerRow.length} columns${sampled ? ` (sampled from ${originalLength})` : ''}.`);
     if (announce) {
       toast({
         title: language === 'ar' ? 'حُمّلت المجموعة النشطة' : 'Active dataset loaded',
@@ -798,23 +854,46 @@ export const ModelingStudio = React.forwardRef<any, any>((props, ref) => {
         variant: 'success',
       });
     }
+    if (sampled) {
+      toast({
+        title: language === 'ar' ? 'عيّنة من المجموعة الكبيرة' : 'Large dataset sampled',
+        description: language === 'ar'
+          ? `المجموعة ${originalLength.toLocaleString('en-US')} صفًا؛ حُمّلت عيّنة منتظمة من ${dataRows.length.toLocaleString('en-US')} صفًا لتبقى الصفحة سريعة.`
+          : `The dataset has ${originalLength.toLocaleString('en-US')} rows; a regular sample of ${dataRows.length.toLocaleString('en-US')} rows was loaded to keep the page fast.`,
+        variant: 'info',
+      });
+    }
     return true;
   };
 
   // القراءة المباشرة: مجرد فتح الصفحة يكفي. مصدر واحد للحقيقة هو activeDataset.
   useEffect(() => {
     const dataset = activeDataset;
+    activeDatasetIdRef.current = dataset?.id ?? '';
+    // تبدّلت المجموعة النشطة: أي تحميل قديم ما زال يعمل لم يعد صالحًا. نلغيه
+    // هنا حتى في مسار «المجموعة محمّلة بالفعل»، وإلا أكمل تحميله وكتب بياناته
+    // فوق البيانات الصحيحة، أو تُرك شريط التقدّم عالقًا.
+    if (datasetLoadIdRef.current && datasetLoadIdRef.current !== dataset?.id) {
+      datasetLoadTrackerRef.current.cancel();
+      datasetLoadIdRef.current = '';
+      setDatasetLoadProgress(null);
+    }
     if (!dataset?.id || loadedDatasetIdRef.current === dataset.id) return;
     if (!Array.isArray(dataset.columns) || dataset.columns.length === 0) return;
     if (Array.isArray(dataset.data) && dataset.data.length > 0) {
-      applyActiveDataset(dataset, false);
+      void applyActiveDataset(dataset, false);
       return;
     }
     if (dataset.dataLoading) return;
     if (datasetRequestRef.current === dataset.id) return;
     datasetRequestRef.current = dataset.id;
     void loadDatasetRows(dataset.id).then(loaded => {
-      if (loaded) applyActiveDataset(loaded, false);
+      // تبدّلت المجموعة أثناء جلب الصفوف: لا تفرض المجموعة القديمة.
+      if (activeDatasetIdRef.current !== dataset.id) {
+        if (datasetRequestRef.current === dataset.id) datasetRequestRef.current = '';
+        return;
+      }
+      if (loaded) void applyActiveDataset(loaded, false);
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeDataset?.id, activeDataset?.data?.length, activeDataset?.dataLoading, loadDatasetRows]);
@@ -841,7 +920,8 @@ export const ModelingStudio = React.forwardRef<any, any>((props, ref) => {
       });
       return false;
     }
-    return applyActiveDataset(dataset, true);
+    void applyActiveDataset(dataset, true);
+    return true;
   };
 
   useImperativeHandle(ref, () => ({
@@ -1017,6 +1097,17 @@ print(f"Example prediction: {prediction[0]:.6f}")
   }, [result]);
 
   // Correlation & Multicollinearity Analysis
+  // تحليلات الاستوديو (الارتباط، الحدود، اقتراحات المعالجة) تُحسب على عيّنة
+  // منتظمة: 20 ألف صف تكفي للحكم الإحصائي، وتمنع تجميد الصفحة عند فتح 250 ألف صف.
+  const ANALYTICS_SAMPLE_ROWS = 20_000;
+  const analyticsRows = useMemo(() => {
+    if (rawJsonData.length <= ANALYTICS_SAMPLE_ROWS) return rawJsonData;
+    const stride = Math.ceil(rawJsonData.length / ANALYTICS_SAMPLE_ROWS);
+    const sample: any[][] = [];
+    for (let i = 0; i < rawJsonData.length; i += stride) sample.push(rawJsonData[i]);
+    return sample;
+  }, [rawJsonData]);
+
   const correlationAnalysis = useMemo(() => {
     if (!isParsed || headers.length < 2 || !yAxisCol) {
       return null;
@@ -1024,8 +1115,8 @@ print(f"Example prediction: {prediction[0]:.6f}")
     const candidateFeatureCols = headers.filter(h => h !== yAxisCol);
     if (candidateFeatureCols.length === 0) return null;
 
-    // Convert raw data to objects
-    const dataObjects = rawJsonData.map(row => {
+    // Convert raw data to objects (sample only)
+    const dataObjects = analyticsRows.map(row => {
       const obj: any = {};
       headers.forEach((h, i) => {
         obj[h] = parseFloat(row[i]);
@@ -1041,7 +1132,7 @@ print(f"Example prediction: {prediction[0]:.6f}")
       matrixResult,
       candidateFeatureCols
     };
-  }, [rawJsonData, headers, yAxisCol, isParsed, corrThreshold]);
+  }, [analyticsRows, headers, yAxisCol, isParsed, corrThreshold]);
 
   const preprocessingSuggestions = useMemo(() => {
     if (!isParsed || rawJsonData.length === 0) return [];
@@ -1049,7 +1140,7 @@ print(f"Example prediction: {prediction[0]:.6f}")
     headers.forEach((h, i) => {
       if (h === yAxisCol) return;
       
-      const values = rawJsonData.map(row => row[i]);
+      const values = analyticsRows.map(row => row[i]);
       const numericValues = values.filter(v => typeof v === 'number' && !isNaN(v));
       const stringValues = values.filter(v => typeof v === 'string' && isNaN(Number(v)));
 
@@ -1065,14 +1156,14 @@ print(f"Example prediction: {prediction[0]:.6f}")
       }
     });
     return suggestions;
-  }, [rawJsonData, headers, isParsed, yAxisCol]);
+  }, [analyticsRows, headers, isParsed, yAxisCol]);
 
   const featureBounds = useMemo(() => {
     const bounds: Record<string, { min: number, max: number, step: number, default: number }> = {};
     xAxisCols.forEach(col => {
       const idx = headers.indexOf(col);
       if (idx === -1) return;
-      const values = rawJsonData.map(row => parseFloat(row[idx])).filter(v => !isNaN(v));
+      const values = analyticsRows.map(row => parseFloat(row[idx])).filter(v => !isNaN(v));
       if (values.length > 0) {
         const { min, max } = minMaxOf(values);
         const step = (max - min) / 100 || 1;
@@ -1081,7 +1172,7 @@ print(f"Example prediction: {prediction[0]:.6f}")
       }
     });
     return bounds;
-  }, [rawJsonData, headers, xAxisCols]);
+  }, [analyticsRows, headers, xAxisCols]);
 
   useEffect(() => {
     if (mainViewMode === 'inference' && result) {
@@ -3610,6 +3701,35 @@ metrics: {
         </div>
       </div>
       
+      {/* شريط تقدّم التحميل: التحويل يحدث على دفعات، والصفحة تبقى قابلة للاستخدام. */}
+      {datasetLoadProgress && (() => {
+        const percent = datasetLoadProgress.total
+          ? Math.min(100, Math.round((datasetLoadProgress.done / datasetLoadProgress.total) * 100))
+          : 0;
+        return (
+          <div className="flex flex-wrap items-center gap-3 border border-blue-500/40 bg-blue-500/10 px-4 py-3 rounded-lg">
+            <span className="w-4 h-4 border-2 border-blue-500 border-t-transparent rounded-full animate-spin shrink-0" aria-hidden="true" />
+            <span className="text-xs font-semibold text-[var(--cds-text-01)]">
+              {language === 'ar'
+                ? `جارٍ تحميل «${datasetLoadProgress.name}»… ${percent}%`
+                : `Loading “${datasetLoadProgress.name}”… ${percent}%`}
+            </span>
+            <div
+              className="h-1.5 flex-1 min-w-32 bg-[var(--cds-layer-02)] overflow-hidden"
+              role="progressbar"
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={percent}
+            >
+              <div className="h-full bg-blue-600 transition-all duration-150" style={{ width: `${percent}%` }} />
+            </div>
+            <span className="text-[11px] font-mono text-[var(--cds-text-03)]">
+              {datasetLoadProgress.done.toLocaleString('en-US')} / {datasetLoadProgress.total.toLocaleString('en-US')}
+            </span>
+          </div>
+        );
+      })()}
+
       {/* File Upload & Synthetic Datasets Bar (Data Pipeline Hub) */}
       <div className="grid grid-cols-1 md:grid-cols-3 gap-6 bg-[var(--cds-layer-02)]/30 p-5 rounded-xl border border-[var(--cds-border-subtle)] shadow-sm">
         <div className="md:col-span-1 space-y-3">

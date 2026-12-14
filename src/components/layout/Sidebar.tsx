@@ -48,47 +48,69 @@ const SidebarNavList: React.FC<{ isCollapsed?: boolean; isMobile?: boolean; onNa
 }) => {
   const { activeTab, setActiveTab, startTour, language, t, user } = useApp();
 
-  const navItems = [
-    { id: 'landing', label: t.nav.landing, icon: Compass },
-    { id: 'datasets', label: t.nav.datasets, icon: Database },
-    { id: 'datamodeling', label: t.nav.datamodeling, icon: Workflow, badge: 'AI ERD' },
-    { id: 'profiling', label: t.nav.profiling, icon: BarChart2 },
-    { id: 'explorer', label: t.nav.explorer, icon: Table },
-    { id: 'dashboards', label: t.nav.dashboards, icon: LayoutDashboard },
-    { id: 'nl2sql', label: t.nav.nl2sql, icon: Terminal, badge: '9-Layer' },
-    { id: 'schemadesigner', label: t.nav.schemadesigner, icon: Shapes, badge: 'draw.io' },
-    { id: 'backend', label: t.nav.backend, icon: Server, badge: 'SQL→API' },
-    { id: 'models', label: t.nav.models, icon: Cpu, badge: 'Ollama' },
-    { id: 'guide', label: t.nav.guide, icon: HelpCircle, badge: 'New' },
-    { id: 'platform-info', label: t.nav.platformInfo, icon: BookOpen, badge: 'Docs' },
-    { id: 'assistant', label: t.nav.assistant, icon: Bot, badge: 'AI' },
-    { id: 'discussions', label: t.nav.discussions, icon: MessagesSquare, badge: 'Groups' },
-    { id: 'workflow', label: t.nav.workflow, icon: Workflow, badge: 'Agent' },
-    { id: 'reports', label: t.nav.reports, icon: FileText },
-    { id: 'intelligence', label: t.nav.intelligence, icon: Sparkles, badge: '20×' },
-    { id: 'decisions', label: t.nav.decisions, icon: Scale, badge: 'OR' },
-    { id: 'audit', label: t.nav.audit, icon: ShieldAlert },
-    // الإدارة تظهر للمدير فقط؛ غير المدير كان يفتح صفحة تفشل كل طلباتها بـ403
-    ...(user?.role === 'admin' ? [{ id: 'admin', label: t.nav.admin, icon: Settings }] : []),
-    { id: 'developer', label: t.nav.developer, icon: Contact },
+  // خمس مجموعات بدل قائمة طويلة واحدة: المستخدم الجديد يعرف من أين يبدأ.
+  // الترتيب هو ترتيب العمل: بيانات ← بناء ← تحليل ← مشاركة/إدارة.
+  const isAr = language === 'ar';
+  const NAV_GROUPS = [
+    { id: 'home', label: isAr ? 'الرئيسية' : 'Home' },
+    { id: 'data', label: isAr ? 'البيانات' : 'Data' },
+    { id: 'build', label: isAr ? 'البناء والنمذجة' : 'Build & Model' },
+    { id: 'analyze', label: isAr ? 'التحليل والتقارير' : 'Analyze & Report' },
+    { id: 'manage', label: isAr ? 'التعاون والإدارة' : 'Collaborate & Manage' },
+  ];
 
-  // صفحة طلبات الاقتراحات — للأدمن فقط
-  ...(user?.role === 'admin' ? [{ id: 'suggestions', label: t.nav.suggestions, icon: Inbox }] : []),
+  const navItems = [
+    { id: 'landing', label: t.nav.landing, icon: Compass, group: 'home' },
+
+    { id: 'datasets', label: t.nav.datasets, icon: Database, group: 'data' },
+    { id: 'profiling', label: t.nav.profiling, icon: BarChart2, group: 'data' },
+    { id: 'explorer', label: t.nav.explorer, icon: Table, group: 'data' },
+
+    { id: 'datamodeling', label: t.nav.datamodeling, icon: Workflow, badge: 'AI ERD', group: 'build' },
+    { id: 'schemadesigner', label: t.nav.schemadesigner, icon: Shapes, badge: 'draw.io', group: 'build' },
+    { id: 'backend', label: t.nav.backend, icon: Server, badge: 'SQL→API', group: 'build' },
+    { id: 'models', label: t.nav.models, icon: Cpu, badge: 'Ollama', group: 'build' },
+
+    { id: 'nl2sql', label: t.nav.nl2sql, icon: Terminal, badge: '9-Layer', group: 'analyze' },
+    { id: 'dashboards', label: t.nav.dashboards, icon: LayoutDashboard, group: 'analyze' },
+    { id: 'reports', label: t.nav.reports, icon: FileText, group: 'analyze' },
+    { id: 'assistant', label: t.nav.assistant, icon: Bot, badge: 'AI', group: 'analyze' },
+    { id: 'workflow', label: t.nav.workflow, icon: Workflow, badge: 'Agent', group: 'analyze' },
+    { id: 'intelligence', label: t.nav.intelligence, icon: Sparkles, badge: '20×', group: 'analyze' },
+    { id: 'decisions', label: t.nav.decisions, icon: Scale, badge: 'OR', group: 'analyze' },
+
+    { id: 'discussions', label: t.nav.discussions, icon: MessagesSquare, badge: 'Groups', group: 'manage' },
+    { id: 'audit', label: t.nav.audit, icon: ShieldAlert, group: 'manage' },
+    { id: 'developer', label: t.nav.developer, icon: Contact, group: 'manage' },
+    { id: 'guide', label: t.nav.guide, icon: HelpCircle, badge: 'New', group: 'manage' },
+    { id: 'platform-info', label: t.nav.platformInfo, icon: BookOpen, badge: 'Docs', group: 'manage' },
+    // الإدارة تظهر للمدير فقط؛ غير المدير كان يفتح صفحة تفشل كل طلباتها بـ403
+    ...(user?.role === 'admin' ? [{ id: 'admin', label: t.nav.admin, icon: Settings, group: 'manage' }] : []),
+    // صفحة طلبات الاقتراحات — للأدمن فقط
+    ...(user?.role === 'admin' ? [{ id: 'suggestions', label: t.nav.suggestions, icon: Inbox, group: 'manage' }] : []),
   ];
 
   return (
     <div className="space-y-0.5">
       {!isCollapsed && (
         <div className="px-4 py-2 text-[10px] font-mono font-bold text-[var(--cds-text-03)] uppercase tracking-wider">
-          WORKSPACE NAVIGATION
+          {language === 'ar' ? 'مساحة العمل' : 'WORKSPACE'}
         </div>
       )}
-      {navItems.map(item => {
+      {navItems.map((item, index) => {
         const Icon = item.icon;
         const isActive = activeTab === item.id;
+        const previousGroup = index > 0 ? (navItems[index - 1] as { group?: string }).group : undefined;
+        const groupChanged = item.group !== previousGroup;
+        const groupLabel = NAV_GROUPS.find(group => group.id === item.group)?.label;
         return (
+          <React.Fragment key={item.id}>
+          {groupChanged && !isCollapsed && groupLabel && (
+            <div className="px-4 pt-3 pb-1 text-[10px] font-mono font-bold text-[var(--cds-text-03)] uppercase tracking-wider">
+              {groupLabel}
+            </div>
+          )}
           <button
-            key={item.id}
             onClick={() => {
               setActiveTab(item.id);
               onNavigate?.();
@@ -138,6 +160,7 @@ const SidebarNavList: React.FC<{ isCollapsed?: boolean; isMobile?: boolean; onNa
               <span className="absolute inset-y-1 start-0 w-0.5 rounded-full bg-[var(--cds-interactive-01)]" data-testid="mobile-sidebar-active-indicator" />
             )}
           </button>
+          </React.Fragment>
         );
       })}
 
