@@ -60,6 +60,8 @@ export const InteractiveErdCanvas: React.FC<InteractiveErdCanvasProps> = ({
   const [nodePositions, setNodePositions] = useState<Record<string, NodePosition>>({});
   const [draggingNodeId, setDraggingNodeId] = useState<string | null>(null);
   const [dragOffset, setDragOffset] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  // الجداول التي رتّبها المستخدم بنفسه — لا يحرّكها التخطيط المغناطيسي ولا التصدير يغيّر أماكنها.
+  const userPositionedRef = useRef<Set<string>>(new Set());
 
   // Interactive Drag-to-Connect Edge State
   const [connectingSource, setConnectingSource] = useState<{
@@ -153,6 +155,7 @@ export const InteractiveErdCanvas: React.FC<InteractiveErdCanvasProps> = ({
 
       // Gentle integration with damping + soft boundary
       tables.forEach(t => {
+        if (userPositionedRef.current.has(t.name)) return; // أماكن المستخدم ثابتة
         const p = positions[t.name];
         p.x = Math.max(20, p.x + Math.max(-24, Math.min(24, fx[t.name])));
         p.y = Math.max(20, p.y + Math.max(-24, Math.min(24, fy[t.name])));
@@ -167,11 +170,15 @@ export const InteractiveErdCanvas: React.FC<InteractiveErdCanvasProps> = ({
     if (!magneticMode || tables.length === 0) return;
     const relaxed = computeMagneticLayout();
     setNodePositions(prev => {
-      // Preserve user-dragged exceptions only while actively dragging
+      // احتفظ بأماكن الجداول التي رتّبها المستخدم (وبالجدول الذي يسحبه الآن)
+      const next = { ...relaxed };
+      userPositionedRef.current.forEach(name => {
+        if (prev[name]) next[name] = prev[name];
+      });
       if (draggingNodeId && prev[draggingNodeId]) {
-        return { ...relaxed, [draggingNodeId]: prev[draggingNodeId] };
+        next[draggingNodeId] = prev[draggingNodeId];
       }
-      return relaxed;
+      return next;
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tables, relationships, magneticMode]);
@@ -182,6 +189,7 @@ export const InteractiveErdCanvas: React.FC<InteractiveErdCanvasProps> = ({
   }, [connectingSource]);
 
   const snapIntoOrbit = (sourceTable: string, targetTable: string) => {
+    if (userPositionedRef.current.has(targetTable) || userPositionedRef.current.has(sourceTable)) return;
     const a = nodePositions[sourceTable];
     const b = nodePositions[targetTable];
     if (!a || !b) return;
@@ -259,6 +267,7 @@ export const InteractiveErdCanvas: React.FC<InteractiveErdCanvasProps> = ({
 
   const handleCanvasMouseUp = () => {
     setIsPanningCanvas(false);
+    if (draggingNodeId) userPositionedRef.current.add(draggingNodeId);
     setDraggingNodeId(null);
     if (connectingSource) {
       setConnectingSource(null);
@@ -331,6 +340,7 @@ export const InteractiveErdCanvas: React.FC<InteractiveErdCanvasProps> = ({
 
   // Auto-Arrange Layout (Clean Grid Positioning)
   const handleAutoLayout = () => {
+    userPositionedRef.current.clear();
     const newPositions: Record<string, NodePosition> = {};
     const cols = Math.ceil(Math.sqrt(tables.length || 1));
     tables.forEach((tbl, idx) => {
