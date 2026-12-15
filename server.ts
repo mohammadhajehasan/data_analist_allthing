@@ -4706,7 +4706,7 @@ app.get('/api/datasets/:id/rows', async (req, res) => {
 app.put('/api/datasets/:id', async (req, res) => {
   const user = await authUserFromReq(req);
   if (!user) return res.status(401).json({ error: 'جلسة غير صالحة — سجّل الدخول أولاً' });
-  const dataset = req.body;
+  let dataset = req.body;
   if (!dataset || typeof dataset !== 'object' || !dataset.id) {
     return res.status(400).json({ error: 'جسم المجموعة غير صالح' });
   }
@@ -4714,20 +4714,29 @@ app.put('/api/datasets/:id', async (req, res) => {
     return res.status(400).json({ error: 'معرّف المجموعة في المسار لا يطابق الجسم' });
   }
   // حماية الصفوف: جسم بلا صفوف (مثلاً حفظ ملخص/اسم) لا يمسح الصفوف المخزنة
+  let preservedRows = false;
   if ((!Array.isArray(dataset.data) || dataset.data.length === 0)) {
     const existing = await getUserDataset(user.id, dataset.id);
     if (existing) {
       try {
         const prior = JSON.parse(existing.payload);
         if (Array.isArray(prior?.data) && prior.data.length > 0) {
-          dataset.data = prior.data;
-          dataset.dataLoaded = true;
-          dataset.rowCount = prior.rowCount ?? prior.data.length;
+          // دمج البيانات الوصفية الجديدة فوق القديمة وإبقاء الصفوف المخزنة
+          dataset = {
+            ...prior,
+            ...dataset,
+            data: prior.data,
+            dataLoaded: true,
+            rowCount: dataset.rowCount ?? prior.rowCount ?? prior.data.length,
+          };
+          preservedRows = true;
         }
       } catch { /* جسم قديم تالف — يُحفظ كما أتى */ }
     }
   }
-  const result = await upsertUserDataset(user.id, dataset);
+  // مجموعة مخزنة صفوفها أكبر من الحد (مثل 500k): نسمح بتحديث البيانات الوصفية
+  // مع إبقاء الصفوف المخزنة كما هي بدل رفض الطلب بـ413.
+  const result = await upsertUserDataset(user.id, dataset, undefined, { allowOversizeUpdate: preservedRows });
   if (!result.ok) return res.status(413).json({ error: result.error });
   res.json({ ok: true });
 });
@@ -5566,10 +5575,14 @@ app.use((err: any, _req: express.Request, res: express.Response, _next: express.
   console.error('[UNHANDLED]', err?.stack || err?.message || String(err));
   // Return a generic safe message — never expose err.message verbatim
   const status = typeof err?.status === 'number' ? err.status : 500;
+  // 413 من محلل JSON (الجسم أكبر من API_BODY_LIMIT): رسالة واضحة بدل "خطأ داخلي".
+  const isPayloadTooLarge = status === 413 || err?.type === 'entity.too.large';
   res.status(status).json({
-    error: status === 401 ? 'جلسة غير صالحة — سجّل الدخول أولاَ'
+    error: isPayloadTooLarge ? 'PAYLOAD_TOO_LARGE'
+          : status === 401 ? 'جلسة غير صالحة — سجّل الدخول أولاَ'
           : status === 403 ? 'ممنوع — ليس لديك صلاحية لهذه العملية'
           : 'حدث خطأ داخلي — حاول مجدداً لاحقاً',
+    ...(isPayloadTooLarge ? { message: 'حجم البيانات المرسلة يتجاوز حد الخادم' } : {}),
   });
 });
 

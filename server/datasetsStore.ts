@@ -30,7 +30,7 @@ export interface StoredDatasetRow {
 export interface DatasetsStore {
   listByUser(userId: string): Promise<StoredDatasetRow[]>;
   get(userId: string, datasetId: string): Promise<StoredDatasetRow | null>;
-  upsert(userId: string, dataset: any, sizeBytes?: number): Promise<{ ok: boolean; error?: string }>;
+  upsert(userId: string, dataset: any, sizeBytes?: number, options?: { allowOversizeUpdate?: boolean }): Promise<{ ok: boolean; error?: string }>;
   remove(userId: string, datasetId: string): Promise<boolean>;
   removeMany(userId: string, ids: string[]): Promise<number>;
   removeManyForUser(userId: string, keepIds?: string[]): Promise<number>;
@@ -94,7 +94,7 @@ export async function createDatasetsStore(): Promise<DatasetsStore> {
       }
     },
 
-    async upsert(userId: string, dataset: any, sizeBytes?: number): Promise<{ ok: boolean; error?: string }> {
+    async upsert(userId: string, dataset: any, sizeBytes?: number, options?: { allowOversizeUpdate?: boolean }): Promise<{ ok: boolean; error?: string }> {
       try {
         if (!dataset || typeof dataset !== 'object' || !dataset.id) {
           return { ok: false, error: 'بيانات المجموعة غير صالحة' };
@@ -106,7 +106,9 @@ export async function createDatasetsStore(): Promise<DatasetsStore> {
         }
         const payload = JSON.stringify(dataset);
         const size = sizeBytes ?? Buffer.byteLength(payload, 'utf8');
-        if (size > getDatasetSizeLimitBytes()) {
+        // allowOversizeUpdate: تحديث بيانات وصفية لمجموعة مخزنة سابقاً بصفوف أكبر من الحد
+        // (مثل مجموعة 500,000 صف) — لا نرفضه لأن الصفوف نفسها لم تضيف شيئاً جديداً.
+        if (size > getDatasetSizeLimitBytes() && !(options?.allowOversizeUpdate && exists)) {
           return {
             ok: false,
             error: `حجم المجموعة (${(size / 1024 / 1024).toFixed(1)}MB) يتجاوز حد التخزين الخادمي (${(getDatasetSizeLimitBytes() / 1024 / 1024).toFixed(0)}MB) — استخدم DATASET_SERVER_LIMIT_MB`,
@@ -193,8 +195,8 @@ export async function getUserDataset(userId: string, id: string): Promise<Stored
   return (await getDefault()).get(userId, id);
 }
 
-export async function upsertUserDataset(userId: string, dataset: any, sizeBytes?: number): Promise<{ ok: boolean; error?: string }> {
-  return (await getDefault()).upsert(userId, dataset, sizeBytes);
+export async function upsertUserDataset(userId: string, dataset: any, sizeBytes?: number, options?: { allowOversizeUpdate?: boolean }): Promise<{ ok: boolean; error?: string }> {
+  return (await getDefault()).upsert(userId, dataset, sizeBytes, options);
 }
 
 export async function deleteUserDataset(userId: string, id: string): Promise<boolean> {

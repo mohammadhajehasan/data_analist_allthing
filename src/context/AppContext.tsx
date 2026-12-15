@@ -34,6 +34,7 @@ import { checkOllamaEngineHealth } from '../services/aiService';
 import { aiAuthHeaders, fetchServerAiProviders } from '../utils/aiAccessGuard';
 import { readTabFromLocation } from '../utils/appRoutes';
 import { reportSaveFailure } from '../utils/saveFailure';
+import { buildDatasetSyncPayload } from '../utils/datasetSyncPayload';
 
 export type ToastMethods = {
   (options: { title: string; description?: string; message?: string; variant?: 'success' | 'error' | 'warning' | 'info'; type?: 'success' | 'error' | 'warning' | 'info'; duration?: number }): string;
@@ -480,6 +481,8 @@ export const AppProvider: React.FC<{
   // حفظ/تحديث مجموعة على الخادم (fire-and-forget — لا يبطئ الاستيراد)
   // يعتمد XMLHttpRequest لقياس رجع تقدّم الرفع الحقيقي (fetch لا يوفره للمُرسل)،
   // ويُبثّ الحالة عبر حدث window موحّد «carbon-dataset-sync-progress» لأي واجهة تريد عرض شريط تقدّم.
+  // يُعلِم مرة واحدة لكل مجموعة أن صفوفها الكبيرة لم تُرفع (حُفظت البيانات الوصفية فقط).
+  const largeDatasetNoticeRef = useRef<Set<string>>(new Set());
   const syncDatasetToServer = useCallback((ds: Dataset) => {
     if (!authUserRef.current) return;
     try {
@@ -489,17 +492,6 @@ export const AppProvider: React.FC<{
         } catch { /* noop */ }
       };
       announce(0.02);
-      // التسلسل خارج تزامن اللقطات الصغيرة يُحرَّك مباشرة — قبله نمنح المتصفح قسماً للرسم
-      const body = JSON.stringify(ds);
-      announce(0.35);
-      const headers = authHeaders();
-      const xhr = new XMLHttpRequest();
-      xhr.open('PUT', `/api/datasets/${encodeURIComponent(ds.id)}`);
-      Object.entries(headers).forEach(([k, v]) => (k !== 'Content-Type') && xhr.setRequestHeader(k, String(v)));
-      xhr.setRequestHeader('Content-Type', 'application/json');
-      xhr.upload.onprogress = (e) => {
-        if (e.lengthComputable) announce(0.35 + 0.6 * (e.loaded / e.total));
-      };
       const fail = () => {
         announce(-1);
         reportSaveFailure({
@@ -509,12 +501,46 @@ export const AppProvider: React.FC<{
           messageEn: 'It exists only in this session. Check the connection and retry before closing the page.',
         });
       };
-      xhr.onload = () => {
-        if (xhr.status >= 400) fail();
-        else announce(1);
+      const headers = authHeaders();
+      const send = (payload: ReturnType<typeof buildDatasetSyncPayload>, allowRetry: boolean) => {
+        const xhr = new XMLHttpRequest();
+        xhr.open('PUT', `/api/datasets/${encodeURIComponent(ds.id)}`);
+        Object.entries(headers).forEach(([k, v]) => (k !== 'Content-Type') && xhr.setRequestHeader(k, String(v)));
+        xhr.setRequestHeader('Content-Type', 'application/json');
+        xhr.upload.onprogress = (e) => {
+          if (e.lengthComputable) announce(0.35 + 0.6 * (e.loaded / e.total));
+        };
+        xhr.onload = () => {
+          // 413: الجسم أكبر من حد الخادم — أعد المحاولة ببيانات وصفية فقط بدل فقدان الحفظ.
+          if (xhr.status === 413 && allowRetry && !payload.rowsOmitted) {
+            send(buildDatasetSyncPayload(ds, { omitRows: true }), false);
+            return;
+          }
+          if (xhr.status >= 400) {
+            fail();
+            return;
+          }
+          announce(1);
+          if (payload.rowsOmitted) {
+            if (!largeDatasetNoticeRef.current.has(ds.id)) {
+              largeDatasetNoticeRef.current.add(ds.id);
+              toast.info(
+                language === 'ar' ? 'مجموعة كبيرة — حُفظت بياناتها الوصفية فقط' : 'Large dataset — metadata only was saved',
+                language === 'ar'
+                  ? 'حجم الصفوف أكبر من حد الخادم، فبقيت الصفوف المخزنة سابقاً كما هي ولم تُمس.'
+                  : 'The rows exceed the server limit, so previously stored rows were left untouched.'
+              );
+            }
+          } else {
+            largeDatasetNoticeRef.current.delete(ds.id);
+          }
+        };
+        xhr.onerror = fail;
+        xhr.send(payload.body);
       };
-      xhr.onerror = fail;
-      xhr.send(body);
+      const payload = buildDatasetSyncPayload(ds);
+      announce(0.35);
+      send(payload, true);
     } catch { /* الاستمرارية تحسين — لا تُعطّل الواجهة أبداً */ }
   }, [authHeaders]);
 
