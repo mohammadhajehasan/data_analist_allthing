@@ -288,8 +288,8 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onAuthSuccess }) => {
           </video>
         )}
         {/* تعتيم للنص: أغمق في الوسط حيث البطاقة، وأفتح عند الحواف. */}
-        <div className="absolute inset-0 bg-[#0b0f18]/45" />
-        <div className="absolute inset-0 bg-[radial-gradient(ellipse_at_center,rgba(11,15,24,0.82)_0%,rgba(11,15,24,0.55)_45%,rgba(11,15,24,0.3)_100%)]" />
+        <div className="absolute inset-0 bg-[#0b0f18]/20" />
+        <div className="absolute inset-0 bg-[radial-gradient(ellipse_at_center,rgba(11,15,24,0.45)_0%,rgba(11,15,24,0.30)_45%,rgba(11,15,24,0.15)_100%)]" />
       </div>
 
       <div className="relative z-10 flex min-h-screen items-center justify-center p-4 py-10">
@@ -320,7 +320,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onAuthSuccess }) => {
         </div>
 
         {/* Card — زجاجية: شبه شفافة مع تمويه خلفها ليبقى الفيديو ظاهرًا. */}
-        <div className="bg-[#141a26]/45 backdrop-blur-xl border border-white/15 rounded-2xl shadow-2xl shadow-black/40 p-6">
+        <div className="bg-[#141a26]/30 backdrop-blur-lg border border-white/15 rounded-2xl shadow-2xl shadow-black/40 p-6">
           {/* Mode tabs — مخفية داخل نافذة الاستعادة */}
           {forgotMode ? (
             <div className="text-center mb-5">
