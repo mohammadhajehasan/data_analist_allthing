@@ -208,7 +208,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onAuthSuccess }) => {
     }
   };
 
-  const inputCls = 'w-full ps-9 pe-3 py-2.5 text-sm bg-[var(--cds-layer-02,#262626)] text-[var(--cds-text-01,#f4f4f4)] border border-[var(--cds-border-subtle,#393939)] rounded-lg focus:border-[var(--cds-interactive-01)] focus:outline-hidden focus:ring-1 focus:ring-blue-600/40 transition-colors';
+  const inputCls = 'w-full ps-9 pe-3 py-2.5 text-sm bg-white/10 text-[var(--cds-text-01,#f4f4f4)] placeholder:text-white/55 border border-white/15 rounded-lg focus:border-[var(--cds-interactive-01)] focus:outline-hidden focus:ring-1 focus:ring-blue-600/40 transition-colors backdrop-blur-sm';
 
   // Bilingual copy for the login gate
   const T = isAr
@@ -319,8 +319,8 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onAuthSuccess }) => {
           </p>
         </div>
 
-        {/* Card */}
-        <div className="bg-[var(--cds-layer-01,#262626)]/95 backdrop-blur-md border border-[var(--cds-border-subtle,#393939)] rounded-2xl shadow-2xl p-6">
+        {/* Card — زجاجية: شبه شفافة مع تمويه خلفها ليبقى الفيديو ظاهرًا. */}
+        <div className="bg-[#141a26]/45 backdrop-blur-xl border border-white/15 rounded-2xl shadow-2xl shadow-black/40 p-6">
           {/* Mode tabs — مخفية داخل نافذة الاستعادة */}
           {forgotMode ? (
             <div className="text-center mb-5">
@@ -330,7 +330,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onAuthSuccess }) => {
               <h2 className="text-base font-bold text-[var(--cds-text-01,#f4f4f4)]">{T.forgotTitle}</h2>
             </div>
           ) : (
-          <div className="grid grid-cols-2 gap-1 p-1 bg-[var(--cds-layer-02,#161616)] rounded-lg mb-5">
+          <div className="grid grid-cols-2 gap-1 p-1 bg-white/10 border border-white/10 rounded-lg mb-5">
             {(['login', 'register'] as const).map((m) => (
               <button
                 key={m}
