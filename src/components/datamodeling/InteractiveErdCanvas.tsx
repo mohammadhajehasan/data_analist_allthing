@@ -21,8 +21,10 @@ import {
   Database,
   ArrowRight,
   ChevronDown,
-  Magnet
+  Magnet,
+  Download
 } from 'lucide-react';
+import { downloadErdDrawio } from '../../utils/erdDrawioExport';
 
 interface InteractiveErdCanvasProps {
   tables: DataModelTable[];
@@ -519,6 +521,17 @@ export const InteractiveErdCanvas: React.FC<InteractiveErdCanvasProps> = ({
           >
             <Plus className="w-3.5 h-3.5" />
             <span>{isAr ? 'ربط علاقة جديدة' : 'Add Link'}</span>
+          </button>
+
+          {/* Export Diagram as draw.io (.drawio) */}
+          <button
+            onClick={() => downloadErdDrawio(tables, relationships, nodePositions)}
+            disabled={tables.length === 0}
+            className="px-3 py-1.5 bg-[var(--cds-layer-01)] hover:bg-[var(--cds-hover-ui)] border border-[var(--cds-border-subtle)] text-[var(--cds-text-01)] text-xs font-mono flex items-center gap-1.5 rounded-lg transition-colors disabled:opacity-50 cursor-pointer"
+            title={isAr ? 'تنزيل مخطط العلاقات كملف .drawio لفتحه في draw.io' : 'Download the ERD as a .drawio file for draw.io'}
+          >
+            <Download className="w-3.5 h-3.5 text-[#42be65]" />
+            <span>{isAr ? 'تصدير المخطط' : 'Export Diagram'}</span>
           </button>
         </div>
       </div>
