@@ -33,8 +33,18 @@ function edgeArrows(type: DataModelRelationship['relationshipType']): string {
   }
 }
 
+const ROW_H = 24;
+const HEADER_H = 30;
+
+/** أسماء الجداول تُعرض بالترتيب المنطقي (LTR) حتى لا تختلط الأجزاء العربية واللاتينية. */
+function tableLabel(name: string): string {
+  const safe = escapeXml(name);
+  if (/[\u0600-\u06FF]/.test(name)) return escapeXml(`<div dir="ltr">${safe}</div>`);
+  return safe;
+}
+
 function tableHeight(table: DataModelTable): number {
-  return 30 + Math.max(1, table.columns?.length || 0) * 24;
+  return HEADER_H + (table.columns?.length || 0) * ROW_H;
 }
 
 export function buildErdDrawioXml(
@@ -57,9 +67,10 @@ export function buildErdDrawioXml(
     const height = tableHeight(table);
 
     cells.push(
-      `        <mxCell id="${escapeXml(id)}" value="${escapeXml(table.name)}" ` +
-      `style="shape=table;startSize=30;container=1;collapsible=0;childLayout=tableLayout;` +
-      `fontSize=13;fontStyle=1;fillColor=#1f2937;strokeColor=#4b5563;fontColor=#f4f4f4;rounded=0;shadow=0;" ` +
+      `        <mxCell id="${escapeXml(id)}" value="${tableLabel(table.name)}" ` +
+      `style="shape=table;startSize=${HEADER_H};container=1;collapsible=0;childLayout=tableLayout;fixedRows=1;rowLines=1;` +
+      `fontSize=13;fontStyle=1;align=center;verticalAlign=middle;resizeLast=1;html=1;textDirection=ltr;` +
+      `fillColor=#1f2937;swimlaneFillColor=#111827;strokeColor=#4b5563;fontColor=#f4f4f4;rounded=0;shadow=0;" ` +
       `vertex="1" parent="1">\n` +
       `          <mxGeometry x="${Math.round(pos.x)}" y="${Math.round(pos.y)}" width="${width}" height="${height}" as="geometry" />\n` +
       `        </mxCell>`
@@ -71,10 +82,25 @@ export function buildErdDrawioXml(
         rel => rel.sourceTable === table.name && rel.sourceColumn === col.name
       );
       const label = `${col.name} : ${col.type || 'string'}${isPk ? ' #pk' : ''}${isFk ? ' #fk' : ''}`;
-      const style = `shape=tableRow;horizontal=0;startSize=0;${isPk ? 'fontStyle=1;' : ''}`;
+      const rowId = `${id}-r${r}`;
+      // صف الجدول (tableRow) بقياس صريح، والنص في خلية partialRectangle داخله:
+      // هذا هو النمط الذي يعرضه draw.io فعلياً كصفوف جدول (وليس نصاً عمودياً).
       cells.push(
-        `        <mxCell id="${escapeXml(id)}-r${r}" value="${escapeXml(label)}" style="${style}" vertex="1" parent="${escapeXml(id)}">\n` +
-        `          <mxGeometry as="geometry" />\n` +
+        `        <mxCell id="${escapeXml(rowId)}" value="" ` +
+        `style="shape=tableRow;horizontal=0;startSize=0;swimlaneHead=0;swimlaneBody=0;fillColor=none;collapsible=0;dropTarget=0;` +
+        `points=[[0,0.5],[1,0.5]];portConstraint=eastwest;fontSize=11;fontColor=#f4f4f4;` +
+        `top=0;left=0;right=0;bottom=${r === (table.columns.length - 1) ? 1 : 0};" vertex="1" parent="${escapeXml(id)}">\n` +
+        `          <mxGeometry y="${HEADER_H + r * ROW_H}" width="${width}" height="${ROW_H}" as="geometry" />\n` +
+        `        </mxCell>`
+      );
+      cells.push(
+        `        <mxCell id="${escapeXml(rowId)}-c1" value="${escapeXml(label)}" ` +
+        `style="shape=partialRectangle;connectable=0;fillColor=none;strokeColor=none;top=0;left=0;bottom=0;right=0;` +
+        `align=left;verticalAlign=middle;overflow=hidden;html=1;whiteSpace=wrap;spacingLeft=6;fontSize=11;fontColor=#f4f4f4;` +
+        `${isPk ? 'fontStyle=1;' : ''}" vertex="1" parent="${escapeXml(rowId)}">\n` +
+        `          <mxGeometry width="${width}" height="${ROW_H}" as="geometry">\n` +
+        `            <mxRectangle width="${width}" height="${ROW_H}" as="alternateBounds" />\n` +
+        `          </mxGeometry>\n` +
         `        </mxCell>`
       );
     });
@@ -94,7 +120,7 @@ export function buildErdDrawioXml(
 
     const label = `${rel.relationshipType}${rel.joinType ? ` | ${rel.joinType}` : ''}`;
     const style =
-      `edgeStyle=entityRelationEdgeStyle;rounded=0;fontSize=10;labelBackgroundColor=#ffffff;` +
+      `edgeStyle=entityRelationEdgeStyle;html=1;rounded=0;fontSize=10;labelBackgroundColor=#ffffff;` +
       `strokeColor=#2563eb;fontColor=#1f2937;${edgeArrows(rel.relationshipType)}`;
 
     cells.push(
